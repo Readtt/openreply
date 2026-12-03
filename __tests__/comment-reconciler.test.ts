@@ -121,6 +121,18 @@ describe("comment polling does not recreate unsafe sends", () => {
       attempts: 1,
       errorMessage: "MetaApiError 1: An unknown error has occurred.",
     },
+    {
+      status: "FAILED",
+      attempts: 1,
+      errorMessage:
+        "Instagram won't deliver a button message to someone who doesn't follow you. Service temporarily unavailable [code=2 sub=1545133 type=OAuthException trace=-]",
+    },
+    {
+      status: "FAILED",
+      attempts: 1,
+      errorMessage:
+        "MetaApiError 100: The comment is invalid for a private reply [code=100 sub=2534025 type=OAuthException trace=-]",
+    },
     { status: "PENDING", attempts: 1, dmDeliveryUnconfirmed: true },
   ])(
     "leaves an unsafe old comment alone while continuing new comments: %j",

@@ -1,9 +1,20 @@
 import {
   classifySendError,
   hasLegacyUnconfirmedDelivery,
+  hasPermanentSendRejection,
   isConfirmedSendRejection,
   isDeliveryUnconfirmed,
+  isNonFollowerButtonRefusal,
+  isPermanentSendRejection,
 } from "@/lib/instagram/delivery-errors";
+import {
+  awaitTypedReply,
+  clearTypedReply,
+  pendingTypedReplies,
+  recordButtonRefusal,
+  refusesButtonsToNonFollowers,
+  withTypedReplyHint,
+} from "@/lib/instagram/non-follower-buttons";
 import { claimCommentDelivery, MAX_COMMENT_SEND_ATTEMPTS } from "./comment-delivery";
 import { createHash } from "node:crypto";
 import { UnrecoverableError, Worker, type Job } from "bullmq";
@@ -102,6 +113,9 @@ const FOLLOW_RECHECK_TOTAL_MS = FOLLOW_RECHECK_DELAYS_MS.reduce(
  */
 
 function formatError(error: unknown): string {
+  if (isNonFollowerButtonRefusal(error)) {
+    return `Instagram won't deliver a button message to someone who doesn't follow you. ${(error as MetaApiError).message}`;
+  }
   if (error instanceof MetaApiError) {
     return `${error.name} ${error.code}: ${error.message}`;
   }
@@ -185,11 +199,75 @@ function buildInlineLinkFallback(
 }
 
 type RevealAutomation = {
+  workspaceId: string;
   dmMessage: string;
   linkButtonLabel: string | null;
   trackedLinks: WorkerTrackedLink[];
   instagramAccount: { instagramId: string };
 };
+
+function refusalAccount(automation: {
+  workspaceId: string;
+  instagramAccount: { instagramId: string };
+}) {
+  return {
+    instagramId: automation.instagramAccount.instagramId,
+    workspaceId: automation.workspaceId,
+  };
+}
+
+/**
+ * A direct message with one postback button. When Instagram refuses the
+ * button because the person doesn't follow, the same words go out as plain
+ * text asking them to reply, and their reply stands in for the tap. A direct
+ * message has no one-shot limit, so the text can follow the refusal.
+ */
+async function sendButtonPromptDirectMessage({
+  accessToken,
+  automation,
+  userId,
+  text,
+  buttonTitle,
+  payload,
+}: {
+  accessToken: InstagramContext;
+  automation: { id: string; workspaceId: string; instagramAccount: { instagramId: string } };
+  userId: string;
+  text: string;
+  buttonTitle: string;
+  payload: string;
+}): Promise<void> {
+  try {
+    await sendDirectMessageWithButton({
+      context: accessToken,
+      instagramAccountId: automation.instagramAccount.instagramId,
+      userId,
+      text,
+      buttonTitle,
+      payload,
+    });
+    return;
+  } catch (buttonError) {
+    if (!isNonFollowerButtonRefusal(buttonError)) throw buttonError;
+    await recordButtonRefusal(refusalAccount(automation), "button prompt DM");
+  }
+  try {
+    await sendDirectMessage({
+      context: accessToken,
+      instagramAccountId: automation.instagramAccount.instagramId,
+      userId,
+      message: withTypedReplyHint(text, buttonTitle),
+    });
+  } catch (fallbackError) {
+    throw classifySendError(fallbackError);
+  }
+  await awaitTypedReply({
+    instagramAccountId: automation.instagramAccount.instagramId,
+    userId,
+    automationId: automation.id,
+    payload,
+  });
+}
 
 /**
  * Deliver a campaign's reveal message as a direct message. Shared by the
@@ -246,8 +324,15 @@ async function sendRevealDirectMessage({
     });
   } catch (buttonError) {
     // A closed messaging window rejects the text retry too, so don't let it
-    // overwrite the original error with a misleading one.
-    if (!isTemplateRejection(buttonError)) throw buttonError;
+    // overwrite the original error with a misleading one. A button refused to
+    // a non-follower is different: the same links get through as text.
+    const refusedToNonFollower = isNonFollowerButtonRefusal(buttonError);
+    if (!isTemplateRejection(buttonError) && !refusedToNonFollower) {
+      throw buttonError;
+    }
+    if (refusedToNonFollower) {
+      await recordButtonRefusal(refusalAccount(automation), `${context} link DM`);
+    }
 
     console.log(
       `[DM Worker] Button template rejected in ${context}, falling back to inline link:`,
@@ -354,7 +439,14 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     const alreadyDmd = existingLog?.status === "SENT";
     const alreadyPublicReplied = Boolean(existingLog?.publicReplySentAt);
+    // A refusal no retry can fix stays failed, unless this is the one-off
+    // retry of refusals older workers misfiled.
+    const refusedForGood =
+      existingLog?.status === "FAILED" &&
+      hasPermanentSendRejection(existingLog.errorMessage) &&
+      !job.data.retryRefusedDm;
     const needsDm = !alreadyDmd && !existingLog?.dmDeliveryUnconfirmed &&
+      !refusedForGood &&
       (existingLog?.attempts ?? 0) < MAX_COMMENT_SEND_ATTEMPTS;
 
     // Skip only when there is genuinely nothing left to do. A comment whose DM
@@ -638,15 +730,35 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     // status at comment time: confirmed followers get the link now, everyone
     // else gets the "follow me first" prompt (re-verified on tap).
     let sendFollowPrompt = false;
+    let followStatus: boolean | null | undefined;
     if (automation.requireFollow && !useOpeningDm) {
-      const alreadyFollows = await getUserFollowStatus({
+      followStatus = await getUserFollowStatus({
         context: accessToken,
         recipientId: commenterId,
       });
       sendFollowPrompt =
         accessToken.provider === "ZERNIO"
-          ? alreadyFollows === false
-          : alreadyFollows !== true;
+          ? followStatus === false
+          : followStatus !== true;
+    }
+
+    // Instagram refuses a button as the first message to someone who doesn't
+    // follow some accounts, and the refusal uses up the comment's one private
+    // reply. Once this account has been refused, anyone not confirmed as a
+    // follower gets the message as plain text (see non-follower-buttons.ts).
+    let plainTextFirst = false;
+    if (
+      accessToken.provider === "META" &&
+      (useOpeningDm || sendFollowPrompt || automation.trackedLinks.length > 0) &&
+      (await refusesButtonsToNonFollowers(refusalAccount(automation)))
+    ) {
+      if (followStatus === undefined) {
+        followStatus = await getUserFollowStatus({
+          context: accessToken,
+          recipientId: commenterId,
+        });
+      }
+      plainTextFirst = followStatus !== true;
     }
 
     let claimed;
@@ -662,6 +774,40 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
       continue;
     }
+    // A button prompt as a private reply, or as plain text that asks for a
+    // typed reply when this person can't be sent a button.
+    const sendPromptPrivateReply = async (
+      text: string,
+      buttonTitle: string,
+      payload: string
+    ) => {
+      if (!plainTextFirst) {
+        await sendPrivateReplyWithButton({
+          context: accessToken,
+          instagramAccountId: automation.instagramAccount.instagramId,
+          commentId: commentId,
+          text,
+          buttonTitle,
+          payload,
+          postId: mediaId,
+        });
+        return;
+      }
+      await sendPrivateReply({
+        context: accessToken,
+        instagramAccountId: automation.instagramAccount.instagramId,
+        commentId: commentId,
+        message: withTypedReplyHint(text, buttonTitle),
+        postId: mediaId,
+      });
+      await awaitTypedReply({
+        instagramAccountId: automation.instagramAccount.instagramId,
+        userId: commenterId,
+        automationId: automation.id,
+        payload,
+      });
+    };
+
     let delivered = false;
     try {
       if (useOpeningDm) {
@@ -670,17 +816,13 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           commenterName,
           trackedLinks: [],
         });
-        await sendPrivateReplyWithButton({
-          context: accessToken,
-          instagramAccountId: automation.instagramAccount.instagramId,
-          commentId: commentId,
-          text: openingText,
-          buttonTitle: automation.openingDmButtonLabel as string,
+        await sendPromptPrivateReply(
+          openingText,
+          automation.openingDmButtonLabel as string,
           // The ":open" marker tells a tap here apart from the follow prompt's
           // own "I'm following" button, which sends the same prefix.
-          payload: `${automation.requireFollow ? "followcheck" : "reveal"}:${automation.id}:open`,
-          postId: mediaId,
-        });
+          `${automation.requireFollow ? "followcheck" : "reveal"}:${automation.id}:open`
+        );
       } else if (sendFollowPrompt) {
         const promptText = renderMessageWithoutLink({
           message:
@@ -688,13 +830,28 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             "quick favor before i send your link. i don't make any money from this, it's free. if you want to support me, just don't unfollow after, and star the repo on github if it helps you. tap the button once you're following and i'll send it over",
           commenterName,
         });
-        await sendPrivateReplyWithButton({
+        await sendPromptPrivateReply(
+          promptText,
+          automation.followPromptButtonLabel || "i'm following",
+          `followcheck:${automation.id}`
+        );
+      } else if (automation.trackedLinks.length > 0 && plainTextFirst) {
+        // Links as plain text: the links themselves are what was asked for.
+        const recipientToken = hashRecipientId(commenterId);
+        await sendPrivateReply({
           context: accessToken,
           instagramAccountId: automation.instagramAccount.instagramId,
           commentId: commentId,
-          text: promptText,
-          buttonTitle: automation.followPromptButtonLabel || "i'm following",
-          payload: `followcheck:${automation.id}`,
+          message: buildInlineLinkFallback(
+            automation.dmMessage,
+            commenterName,
+            automation.trackedLinks,
+            renderMessageWithoutLink({
+              message: automation.dmMessage,
+              commenterName,
+            }) || "Here's your link:",
+            recipientToken
+          ),
           postId: mediaId,
         });
       } else if (automation.trackedLinks.length > 0) {
@@ -786,12 +943,18 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         if (rateLimit?.reserved) await releaseDMSlot(instagramAccountId);
         await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
       }
+      const refusedButton = isNonFollowerButtonRefusal(sendError);
+      if (refusedButton) {
+        await recordButtonRefusal(refusalAccount(automation), "comment private reply");
+      }
       await prisma.dmLog.update({
         where: { automationId_commentId: { automationId: automation.id, commentId } },
         data: {
           status: delivered ? "SENT" : "FAILED",
           ...(delivered ? { dmSentAt: new Date() } : {}),
-          errorMessage: formatError(sendError),
+          errorMessage: refusedButton
+            ? `${formatError(sendError)} The refusal used up this comment's one private reply; from now on people not known to follow get plain text first.`
+            : formatError(sendError),
           dmDeliveryUnconfirmed: isDeliveryUnconfirmed(sendError),
         },
       });
@@ -1061,9 +1224,9 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
         await sendPostbackOnce({
           operationId,
           send: () =>
-            sendDirectMessageWithButton({
-              context: accessToken,
-              instagramAccountId: automation.instagramAccount.instagramId,
+            sendButtonPromptDirectMessage({
+              accessToken,
+              automation,
               userId: userId,
               text: promptText,
               buttonTitle:
@@ -1270,6 +1433,47 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
 }
 
 /**
+ * Someone who was sent a plain-text prompt in place of a button has written
+ * back: their message stands in for the tap, so hand it to the button's own
+ * flow. The job id and `mid` come from the prompt, not the message, so two
+ * quick messages continue the flow once. Returns the campaigns it continued,
+ * which the message must not also trigger.
+ */
+async function continueTypedReplies(
+  job: Job<ProcessMessageJob>
+): Promise<Set<string>> {
+  const { instagramAccountId, senderId } = job.data;
+  const continued = new Set<string>();
+  try {
+    const waits = await pendingTypedReplies(instagramAccountId, senderId);
+    for (const wait of waits) {
+      continued.add(wait.automationId);
+      await getDMQueue().add(
+        POSTBACK_JOB_NAME,
+        {
+          instagramAccountId,
+          accountConnectionId: job.data.accountConnectionId,
+          userId: senderId,
+          payload: wait.payload,
+          mid: `typed-reply:${wait.automationId}:${wait.sentAt}`,
+        },
+        {
+          jobId: `typed_reply_${wait.automationId}_${senderId}_${wait.sentAt}`,
+        }
+      );
+      await clearTypedReply(instagramAccountId, senderId, wait);
+    }
+  } catch (error) {
+    // The wait stays in Redis, so the person's next message continues instead.
+    console.error(
+      "[DM Worker] Failed to continue a typed reply:",
+      formatError(error)
+    );
+  }
+  return continued;
+}
+
+/**
  * Reply to an inbound DM whose text matches a campaign's keywords.
  *
  * The user has messaged us, so the conversation is already open: this path
@@ -1279,6 +1483,8 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
  */
 async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   const { instagramAccountId, messageId, messageText, senderId } = job.data;
+
+  const continued = await continueTypedReplies(job);
 
   const automations = await prisma.automation.findMany({
     where: {
@@ -1301,6 +1507,10 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   const dedupeId = `dm:${messageId}`;
 
   for (const automation of automations) {
+    // This message already stands in for the campaign's button tap; matching
+    // it as a keyword too would send the reveal or follow prompt twice.
+    if (continued.has(automation.id)) continue;
+
     const matchResult = automation.matchAnyWord
       ? { matched: true, matchedKeyword: null }
       : matchKeywords(
@@ -1445,9 +1655,9 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
             "Almost there! Follow me and tap the button below to grab your link 💛",
           commenterName,
         });
-        await sendDirectMessageWithButton({
-          context: accessToken,
-          instagramAccountId: automation.instagramAccount.instagramId,
+        await sendButtonPromptDirectMessage({
+          accessToken,
+          automation,
           userId: senderId,
           text: promptText,
           buttonTitle: automation.followPromptButtonLabel || "I'm following ✅",
@@ -1554,7 +1764,9 @@ async function processJob(job: Job<DmQueueJob>): Promise<void> {
     // formatError() takes unknown; isDeliveryUnconfirmed() is a type guard on
     // Error subclasses, but keep using formatError() for a consistent message
     // format across every UnrecoverableError thrown from this worker.
-    if (isDeliveryUnconfirmed(error))
+    // Retrying these just repeats the same refusal: a button refused to a
+    // non-follower, or a comment whose one private reply is already used.
+    if (isDeliveryUnconfirmed(error) || isPermanentSendRejection(error))
       throw new UnrecoverableError(formatError(error));
     throw error;
   }
