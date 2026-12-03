@@ -18,7 +18,11 @@ import { getRedisConnection } from "@/lib/queue/client";
 import { NON_FOLLOWER_BUTTON_SUBCODE } from "./delivery-errors";
 
 const REFUSAL_MEMORY_MS = 30 * 24 * 60 * 60 * 1000;
+// A refusal seen by another worker reaches this one through the database, so
+// "not refused" is only trusted briefly: each refused button costs a commenter
+// their one private reply.
 const REFUSAL_CACHE_MS = 10 * 60 * 1000;
+const NO_REFUSAL_CACHE_MS = 60 * 1000;
 // Long enough for someone to find a message request days later and answer it.
 const TYPED_REPLY_TTL_SECONDS = 7 * 24 * 60 * 60;
 
@@ -30,7 +34,11 @@ export async function refusesButtonsToNonFollowers(
   account: Account
 ): Promise<boolean> {
   const cached = refusalCache.get(account.instagramId);
-  if (cached && Date.now() - cached.checkedAt < REFUSAL_CACHE_MS) {
+  if (
+    cached &&
+    Date.now() - cached.checkedAt <
+      (cached.refuses ? REFUSAL_CACHE_MS : NO_REFUSAL_CACHE_MS)
+  ) {
     return cached.refuses;
   }
   try {

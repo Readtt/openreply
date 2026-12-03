@@ -24,6 +24,7 @@ import { MAX_COMMENT_SEND_ATTEMPTS } from "./comment-delivery";
 // Instagram allows a private reply within seven days of the comment. A log is
 // written when the comment is processed, at most a little after it was left.
 const PRIVATE_REPLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000 - 60 * 60 * 1000;
+const SYNTHETIC_COMMENT_ID = /^(?:reveal|dm):/;
 const UNCONFIRMED_PREFIX =
   "Message delivery is unconfirmed; automatic retries stopped. Inspect the Instagram inbox before retrying. ";
 
@@ -80,7 +81,12 @@ export async function retryMisfiledRefusals(): Promise<{
       },
       select: { id: true },
     });
+    // Button taps and DM keyword replies are logged under ids like
+    // `reveal:<user>` and `dm:<message>`. They are not comments and have no
+    // private reply to retry, so they are only refiled.
+    const isComment = !SYNTHETIC_COMMENT_ID.test(log.commentId);
     const retry =
+      isComment &&
       !reachedSince &&
       log.createdAt.getTime() >= windowStart &&
       log.automation.isActive &&
@@ -108,6 +114,7 @@ export async function retryMisfiledRefusals(): Promise<{
           commenterName: log.commenterName ?? undefined,
           mediaId: log.automation.postId as string,
           source: "POLLING",
+          retryRefusedDm: true,
         },
         { jobId: `refusal_retry_${log.id}` }
       );

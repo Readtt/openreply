@@ -37,6 +37,9 @@ export interface ProcessCommentJob {
   // Which path enqueued this comment. It is not copied to ProcessedComment or
   // used for reconciliation dedup.
   source?: CommentSource;
+  // Set by the one-off retry of refusals older workers misfiled. Without it a
+  // DM Instagram refused for good is not sent again.
+  retryRefusedDm?: boolean;
 }
 
 // Delivered when a user taps an opening DM's button — carries the reveal target.

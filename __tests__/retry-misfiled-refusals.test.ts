@@ -93,6 +93,7 @@ describe("refiling refusals logged as unconfirmed", () => {
         commenterName: "commenter_user",
         mediaId: "media_101",
         source: "POLLING",
+        retryRefusedDm: true,
       },
       { jobId: "refusal_retry_log_1" }
     );
@@ -122,6 +123,16 @@ describe("refiling refusals logged as unconfirmed", () => {
     });
     expect(mockQueueAdd).not.toHaveBeenCalled();
   });
+
+  it.each(["reveal:commenter_999", "dm:mid_1"])(
+    "only refiles a button tap or DM reply logged as %s, which has no comment to reply to",
+    async (commentId) => {
+      mockFindMany.mockResolvedValue([log({ commentId })]);
+      expect(await retryMisfiledRefusals()).toEqual({ refiled: 1, requeued: 0 });
+      expect(mockUpdate).toHaveBeenCalledTimes(1);
+      expect(mockQueueAdd).not.toHaveBeenCalled();
+    }
+  );
 
   it("skips paused campaigns", async () => {
     mockFindMany.mockResolvedValue([

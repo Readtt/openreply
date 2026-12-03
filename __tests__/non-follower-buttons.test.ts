@@ -144,6 +144,24 @@ describe("remembering refused accounts", () => {
     ).toBe(false);
   });
 
+  it("checks again a minute after a no, so another worker's refusal is seen soon", async () => {
+    vi.useFakeTimers();
+    try {
+      mockFindFirst.mockResolvedValue(null);
+      const account = { instagramId: "ig_recheck", workspaceId: "ws_1" };
+      expect(await refusesButtonsToNonFollowers(account)).toBe(false);
+      expect(await refusesButtonsToNonFollowers(account)).toBe(false);
+      expect(mockFindFirst).toHaveBeenCalledTimes(1);
+
+      mockFindFirst.mockResolvedValue({ id: "event_2" });
+      vi.advanceTimersByTime(61 * 1000);
+      expect(await refusesButtonsToNonFollowers(account)).toBe(true);
+      expect(mockFindFirst).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not throw when the lookup fails", async () => {
     mockFindFirst.mockRejectedValue(new Error("Database unavailable"));
     expect(

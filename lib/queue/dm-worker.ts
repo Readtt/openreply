@@ -1,6 +1,7 @@
 import {
   classifySendError,
   hasLegacyUnconfirmedDelivery,
+  hasPermanentSendRejection,
   isConfirmedSendRejection,
   isDeliveryUnconfirmed,
   isNonFollowerButtonRefusal,
@@ -438,7 +439,14 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     const alreadyDmd = existingLog?.status === "SENT";
     const alreadyPublicReplied = Boolean(existingLog?.publicReplySentAt);
+    // A refusal no retry can fix stays failed, unless this is the one-off
+    // retry of refusals older workers misfiled.
+    const refusedForGood =
+      existingLog?.status === "FAILED" &&
+      hasPermanentSendRejection(existingLog.errorMessage) &&
+      !job.data.retryRefusedDm;
     const needsDm = !alreadyDmd && !existingLog?.dmDeliveryUnconfirmed &&
+      !refusedForGood &&
       (existingLog?.attempts ?? 0) < MAX_COMMENT_SEND_ATTEMPTS;
 
     // Skip only when there is genuinely nothing left to do. A comment whose DM
@@ -1428,13 +1436,18 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
  * Someone who was sent a plain-text prompt in place of a button has written
  * back: their message stands in for the tap, so hand it to the button's own
  * flow. The job id and `mid` come from the prompt, not the message, so two
- * quick messages continue the flow once.
+ * quick messages continue the flow once. Returns the campaigns it continued,
+ * which the message must not also trigger.
  */
-async function continueTypedReplies(job: Job<ProcessMessageJob>): Promise<void> {
+async function continueTypedReplies(
+  job: Job<ProcessMessageJob>
+): Promise<Set<string>> {
   const { instagramAccountId, senderId } = job.data;
+  const continued = new Set<string>();
   try {
     const waits = await pendingTypedReplies(instagramAccountId, senderId);
     for (const wait of waits) {
+      continued.add(wait.automationId);
       await getDMQueue().add(
         POSTBACK_JOB_NAME,
         {
@@ -1457,6 +1470,7 @@ async function continueTypedReplies(job: Job<ProcessMessageJob>): Promise<void> 
       formatError(error)
     );
   }
+  return continued;
 }
 
 /**
@@ -1470,7 +1484,7 @@ async function continueTypedReplies(job: Job<ProcessMessageJob>): Promise<void> 
 async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   const { instagramAccountId, messageId, messageText, senderId } = job.data;
 
-  await continueTypedReplies(job);
+  const continued = await continueTypedReplies(job);
 
   const automations = await prisma.automation.findMany({
     where: {
@@ -1493,6 +1507,10 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   const dedupeId = `dm:${messageId}`;
 
   for (const automation of automations) {
+    // This message already stands in for the campaign's button tap; matching
+    // it as a keyword too would send the reveal or follow prompt twice.
+    if (continued.has(automation.id)) continue;
+
     const matchResult = automation.matchAnyWord
       ? { matched: true, matchedKeyword: null }
       : matchKeywords(

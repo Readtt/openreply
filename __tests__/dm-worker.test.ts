@@ -2034,6 +2034,65 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
     );
   });
 
+  it("doesn't also treat a typed reply as a keyword for the same campaign", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...openingGated, dmTriggerEnabled: true, matchAnyWord: true },
+    ]);
+    mockPendingTypedReplies.mockResolvedValue([
+      { automationId: "auto_789", payload: "reveal:auto_789:open", sentAt: "1" },
+    ]);
+
+    await getProcessor()(createMockMessageJob("send me the link"));
+
+    expect(mockQueueAdd).toHaveBeenCalledTimes(1);
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-postback",
+      expect.anything(),
+      expect.anything()
+    );
+    expect(mockPrisma.dmLog.findUnique).not.toHaveBeenCalled();
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithButton).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+  });
+
+  describe("a comment whose DM Instagram already refused", () => {
+    const refusedLog = {
+      status: "FAILED",
+      attempts: 1,
+      dmDeliveryUnconfirmed: false,
+      publicReplySentAt: new Date(),
+      publicReplyDeliveryUnconfirmed: false,
+      errorMessage:
+        "Instagram won't deliver a button message to someone who doesn't follow you. Service temporarily unavailable [code=2 sub=1545133 type=OAuthException trace=-]",
+    };
+
+    it("isn't sent again by a later job", async () => {
+      mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+      mockPrisma.dmLog.findUnique.mockResolvedValue(refusedLog);
+
+      await getProcessor()(createMockJob());
+
+      expect(mockSendPrivateReply).not.toHaveBeenCalled();
+      expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+      expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
+    });
+
+    it("gets the one-off retry of misfiled refusals, as plain text", async () => {
+      mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+      mockPrisma.dmLog.findUnique.mockResolvedValue(refusedLog);
+      mockRefusesButtons.mockResolvedValue(true);
+      mockGetUserFollowStatus.mockResolvedValue(null);
+
+      await getProcessor()(
+        createMockJob({ ...mockJobData, retryRefusedDm: true })
+      );
+
+      expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+      expect(mockSendPrivateReply).toHaveBeenCalled();
+    });
+  });
+
   it("leaves the wait in place when continuing fails, so the next message can", async () => {
     mockPrisma.automation.findMany.mockResolvedValue([]);
     mockPendingTypedReplies.mockResolvedValue([

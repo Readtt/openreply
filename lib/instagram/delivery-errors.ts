@@ -56,6 +56,19 @@ export function isPermanentSendRejection(error: unknown): boolean {
   );
 }
 
+// The same, read from a logged error message. Neither the polling sweep nor a
+// later job sends the DM again for a comment that failed this way.
+export function hasPermanentSendRejection(
+  error: string | null | undefined,
+): boolean {
+  return Boolean(
+    error &&
+    new RegExp(
+      `\\bsub=(?:${NON_FOLLOWER_BUTTON_SUBCODE}|${PRIVATE_REPLY_USED_SUBCODE})\\b`,
+    ).test(error),
+  );
+}
+
 // Only explicit rejections prove that no message was delivered. Meta code 1,
 // network failures, invalid responses and local persistence failures do not.
 export function isConfirmedSendRejection(error: unknown): boolean {
