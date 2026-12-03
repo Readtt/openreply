@@ -177,6 +177,7 @@ import { MetaApiError, RateLimitError } from "@/lib/meta/client";
 import { createDMWorker } from "../lib/queue/dm-worker";
 import { getRedisConnection } from "@/lib/queue/client";
 import { hashRecipientId } from "@/lib/tracking/server";
+import { NOT_REFUSED_FOR_GOOD } from "@/lib/instagram/delivery-errors";
 
 const usagePeriodStart = new Date("2026-05-01T00:00:00.000Z");
 
@@ -513,6 +514,31 @@ describe("DM Worker — Full Pipeline", () => {
         jobId: "comment_ig_456_comment_555_retry_1",
       })
     );
+  });
+
+  it("never holds over a DM Instagram refused for good, except for the one-off retry", async () => {
+    const rateLimited = {
+      allowed: false,
+      currentCount: 190,
+      remainingDMs: 0,
+      shouldRequeue: true,
+      requeueDelayMs: 1800000,
+      shouldSkip: false,
+      reserved: false,
+    };
+    mockReserveDMSlot.mockResolvedValue(rateLimited);
+    const processor = getProcessor();
+
+    await processor(createMockJob());
+    // The hold write itself leaves out refused rows, so a job that read the log
+    // before the refusal was written can't turn it back into a pending DM.
+    expect(mockPrisma.dmLog.updateMany.mock.calls[0][0].where).toMatchObject(
+      NOT_REFUSED_FOR_GOOD
+    );
+
+    mockPrisma.dmLog.updateMany.mockClear();
+    await processor(createMockJob({ ...mockJobData, retryRefusedDm: true }));
+    expect(mockPrisma.dmLog.updateMany.mock.calls[0][0].where).not.toHaveProperty("AND");
   });
 
   it("should skip with SKIPPED_RATE_LIMIT after max requeue attempts", async () => {
@@ -2310,6 +2336,22 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
     );
     expect(mockReleaseDMSlot).toHaveBeenCalled();
     expect(mockReleaseWorkspaceDMReservation).toHaveBeenCalled();
+  });
+
+  it("doesn't claim a button was tried when only plain text was sent and refused", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+    mockRefusesButtons.mockResolvedValue(true);
+    mockGetUserFollowStatus.mockResolvedValue(null);
+    mockSendPrivateReply.mockRejectedValue(refusal());
+
+    await expect(getProcessor()(createMockJob())).rejects.toBeDefined();
+
+    expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+    const failed = mockPrisma.dmLog.update.mock.calls
+      .map(([args]) => args.data)
+      .find((data) => data.status === "FAILED");
+    expect(failed.errorMessage).toContain("doesn't follow you");
+    expect(failed.errorMessage).not.toContain("Plain text couldn't be sent");
   });
 
   it("keeps an uncertain plain-text retry marked unconfirmed", async () => {

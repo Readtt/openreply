@@ -127,6 +127,30 @@ describe.skipIf(!databaseUrl)("durable comment delivery on Postgres", () => {
         .attempts,
     ).toBe(3);
   });
+  it("won't claim a DM Instagram refused for good, unless told to", async () => {
+    for (const [commentId, errorMessage] of [
+      ["refused", "Service temporarily unavailable [code=2 sub=1545133 type=OAuthException trace=-]"],
+      ["used-up", "The comment is invalid for a private reply [code=100 sub=2534025 type=IGApiException trace=-]"],
+    ]) {
+      const row = await seed(commentId);
+      await state.db.dmLog.update({
+        where: { id: row.id },
+        data: { status: "FAILED", attempts: 1, errorMessage },
+      });
+      // A job that read the log before the refusal was written.
+      expect(await claimCommentDelivery("automation", commentId, "dm")).toBe(false);
+      expect(
+        await claimCommentDelivery("automation", commentId, "dm", { allowRefused: true }),
+      ).toBe(true);
+    }
+    // Other failures, including ones with no message, can still be claimed.
+    const other = await seed("other-failure");
+    await state.db.dmLog.update({
+      where: { id: other.id },
+      data: { status: "FAILED", attempts: 1, errorMessage: null },
+    });
+    expect(await claimCommentDelivery("automation", "other-failure", "dm")).toBe(true);
+  });
   it("claims public replies independently and never repeats a confirmed send", async () => {
     const row = await seed("public");
     expect(await claimCommentDelivery("automation", "public", "public")).toBe(

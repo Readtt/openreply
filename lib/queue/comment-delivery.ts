@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db/client";
+import { NOT_REFUSED_FOR_GOOD } from "@/lib/instagram/delivery-errors";
 
 export const MAX_COMMENT_SEND_ATTEMPTS = 3;
 
@@ -8,6 +9,8 @@ export async function claimCommentDelivery(
   automationId: string,
   commentId: string,
   leg: "dm" | "public",
+  // Only the one-off retry of misfiled refusals may claim a refused DM.
+  { allowRefused = false }: { allowRefused?: boolean } = {},
 ): Promise<boolean> {
   const result = await prisma.dmLog.updateMany({
     where: {
@@ -18,6 +21,7 @@ export async function claimCommentDelivery(
             status: { not: "SENT" as const },
             dmDeliveryUnconfirmed: false,
             attempts: { lt: MAX_COMMENT_SEND_ATTEMPTS },
+            ...(allowRefused ? {} : NOT_REFUSED_FOR_GOOD),
           }
         : { publicReplySentAt: null, publicReplyDeliveryUnconfirmed: false }),
     },

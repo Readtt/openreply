@@ -1,3 +1,4 @@
+import type { Prisma } from "@/app/generated/prisma/client";
 import {
   MetaApiError,
   RateLimitError,
@@ -68,6 +69,18 @@ export function hasPermanentSendRejection(
     ).test(error),
   );
 }
+
+// For the atomic claim and hold writes: leaves out comments whose DM failed
+// that way, so a job that read the log before the failure was written can't
+// send again. Null-safe: SQL's NOT on a null errorMessage would drop the row.
+export const NOT_REFUSED_FOR_GOOD: Prisma.DmLogWhereInput = {
+  AND: [NON_FOLLOWER_BUTTON_SUBCODE, PRIVATE_REPLY_USED_SUBCODE].map((sub) => ({
+    OR: [
+      { errorMessage: null },
+      { NOT: { errorMessage: { contains: `sub=${sub}` } } },
+    ],
+  })),
+};
 
 // Only explicit rejections prove that no message was delivered. Meta code 1,
 // network failures, invalid responses and local persistence failures do not.

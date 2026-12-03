@@ -3,6 +3,7 @@ import {
   hasLegacyUnconfirmedDelivery,
   hasPermanentSendRejection,
   isConfirmedSendRejection,
+  NOT_REFUSED_FOR_GOOD,
   isDeliveryUnconfirmed,
   isNonFollowerButtonRefusal,
   isPermanentSendRejection,
@@ -410,6 +411,7 @@ async function holdComment(
     status: { not: "SENT" as const },
     dmDeliveryUnconfirmed: ownsClaim,
     attempts: { lt: MAX_COMMENT_SEND_ATTEMPTS },
+    ...(job.data.retryRefusedDm ? {} : NOT_REFUSED_FOR_GOOD),
   };
   const clearClaim = ownsClaim ? { dmDeliveryUnconfirmed: false } : {};
 
@@ -840,7 +842,9 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     let claimed;
     try {
-      claimed = await claimCommentDelivery(automation.id, commentId, "dm");
+      claimed = await claimCommentDelivery(automation.id, commentId, "dm", {
+        allowRefused: job.data.retryRefusedDm,
+      });
     } catch (error) {
       if (rateLimit?.reserved) await releaseDMSlot(instagramAccountId);
       await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
@@ -1167,7 +1171,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         data: {
           status: delivered ? "SENT" : "FAILED",
           ...(delivered ? { dmSentAt: new Date() } : {}),
-          errorMessage: refusedButton
+          errorMessage: refusedButton && refusalRecorded
             ? `${formatError(sendError)} Plain text couldn't be sent in its place either, so this comment can't get a private reply. From now on people not known to follow get plain text first.`
             : formatError(sendError),
           dmDeliveryUnconfirmed: isDeliveryUnconfirmed(sendError),
