@@ -820,9 +820,9 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     }
 
     // Instagram refuses a button as the first message to someone who doesn't
-    // follow some accounts, and the refusal uses up the comment's one private
-    // reply. Once this account has been refused, anyone not confirmed as a
-    // follower gets the message as plain text (see non-follower-buttons.ts).
+    // follow some accounts, and the refusal often uses up the comment's one
+    // private reply. Once this account has been refused, anyone not confirmed
+    // as a follower gets the message as plain text (see non-follower-buttons.ts).
     let plainTextFirst = false;
     if (
       accessToken.provider === "META" &&
@@ -851,6 +851,25 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
       continue;
     }
+    // Instagram refused a button to this person: note it, then send the
+    // plain-text version. The refusal doesn't always use up the comment's one
+    // private reply; plain text sent later reached 11 of the first 52 refused.
+    let refusalRecorded = false;
+    const retryRefusedAsText = async (
+      buttonError: unknown,
+      sendText: () => Promise<void>
+    ) => {
+      refusalRecorded = true;
+      await recordButtonRefusal(refusalAccount(automation), "comment private reply");
+      try {
+        await sendText();
+      } catch (fallbackError) {
+        // Refused again, or the reply is used up: the refusal is the story.
+        if (isPermanentSendRejection(fallbackError)) throw buttonError;
+        throw classifySendError(fallbackError);
+      }
+    };
+
     // A button prompt as a private reply, or as plain text that asks for a
     // typed reply when this person can't be sent a button.
     const sendPromptPrivateReply = async (
@@ -858,25 +877,34 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       buttonTitle: string,
       payload: string
     ) => {
-      if (!plainTextFirst) {
-        await sendPrivateReplyWithButton({
+      const sendText = async () => {
+        await sendPrivateReply({
           context: accessToken,
           instagramAccountId: automation.instagramAccount.instagramId,
           commentId: commentId,
-          text,
-          buttonTitle,
-          payload,
+          message: withTypedReplyHint(text, buttonTitle),
           postId: mediaId,
         });
-        return;
+      };
+      if (plainTextFirst) {
+        await sendText();
+      } else {
+        try {
+          await sendPrivateReplyWithButton({
+            context: accessToken,
+            instagramAccountId: automation.instagramAccount.instagramId,
+            commentId: commentId,
+            text,
+            buttonTitle,
+            payload,
+            postId: mediaId,
+          });
+          return;
+        } catch (buttonError) {
+          if (!isNonFollowerButtonRefusal(buttonError)) throw buttonError;
+          await retryRefusedAsText(buttonError, sendText);
+        }
       }
-      await sendPrivateReply({
-        context: accessToken,
-        instagramAccountId: automation.instagramAccount.instagramId,
-        commentId: commentId,
-        message: withTypedReplyHint(text, buttonTitle),
-        postId: mediaId,
-      });
       await awaitTypedReply({
         instagramAccountId: automation.instagramAccount.instagramId,
         userId: commenterId,
@@ -954,10 +982,12 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             postId: mediaId,
           });
         } catch (buttonError) {
-          // Only a template rejection is worth retrying as text. Anything else
-          // (closed window, comment already replied to) fails the same way and
-          // would replace the real error with a misleading one.
-          if (!isTemplateRejection(buttonError)) throw buttonError;
+          // Only a template rejection or a refused button is worth retrying as
+          // text. Anything else (closed window, comment already replied to)
+          // fails the same way and would replace the real error with a
+          // misleading one.
+          const refused = isNonFollowerButtonRefusal(buttonError);
+          if (!refused && !isTemplateRejection(buttonError)) throw buttonError;
 
           console.log(
             "[DM Worker] Button template rejected, falling back to inline link:",
@@ -970,7 +1000,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             bodyText,
             hashRecipientId(commenterId)
           );
-          try {
+          const sendText = async () => {
             await sendPrivateReply({
               context: accessToken,
               instagramAccountId: automation.instagramAccount.instagramId,
@@ -978,8 +1008,15 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
               message: fallbackMessage,
               postId: mediaId,
             });
-          } catch (fallbackError) {
-            throw classifySendError(fallbackError);
+          };
+          if (refused) {
+            await retryRefusedAsText(buttonError, sendText);
+          } else {
+            try {
+              await sendText();
+            } catch (fallbackError) {
+              throw classifySendError(fallbackError);
+            }
           }
         }
       } else {
@@ -1028,7 +1065,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
       }
       const refusedButton = isNonFollowerButtonRefusal(sendError);
-      if (refusedButton) {
+      if (refusedButton && !refusalRecorded) {
         await recordButtonRefusal(refusalAccount(automation), "comment private reply");
       }
       // Meta is throttling the account: stop every queued comment for it from
@@ -1131,7 +1168,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           status: delivered ? "SENT" : "FAILED",
           ...(delivered ? { dmSentAt: new Date() } : {}),
           errorMessage: refusedButton
-            ? `${formatError(sendError)} The refusal used up this comment's one private reply; from now on people not known to follow get plain text first.`
+            ? `${formatError(sendError)} Plain text couldn't be sent in its place either, so this comment can't get a private reply. From now on people not known to follow get plain text first.`
             : formatError(sendError),
           dmDeliveryUnconfirmed: isDeliveryUnconfirmed(sendError),
         },

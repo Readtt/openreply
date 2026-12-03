@@ -2232,31 +2232,101 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
     };
   }
 
-  it("fails a refused private reply for good instead of calling it unconfirmed", async () => {
+  const replyUsedUp = () =>
+    new MetaApiError(
+      100,
+      2534025,
+      "trace",
+      "The comment is invalid for a private reply (/v25.0/ig_456/messages) [code=100 sub=2534025 type=IGApiException trace=trace]"
+    );
+
+  it("sends a refused private reply again as plain text straight away", async () => {
     mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
     mockSendPrivateReplyWithButton.mockRejectedValue(refusal());
+
+    await getProcessor()(createMockJob());
+
+    expect(mockRecordButtonRefusal).toHaveBeenCalledTimes(1);
+    expect(mockRecordButtonRefusal).toHaveBeenCalledWith(
+      account,
+      "comment private reply"
+    );
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReply.mock.calls[0][3]).toBe(
+      'Hey commenter_user, tap below\n\nReply "send me the link" to continue.'
+    );
+    expect(mockAwaitTypedReply).toHaveBeenCalledWith({
+      instagramAccountId: "ig_456",
+      userId: "commenter_999",
+      automationId: "auto_789",
+      payload: "followcheck:auto_789:open",
+    });
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "SENT" }),
+      })
+    );
+  });
+
+  it("sends refused link buttons again as the links written out", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, trackedLinks: links },
+    ]);
+    mockSendPrivateReplyWithLinkButton.mockRejectedValue(refusal());
+
+    await getProcessor()(createMockJob());
+
+    expect(mockRecordButtonRefusal).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReply.mock.calls[0][3]).toContain("/r/abc123");
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "SENT" }),
+      })
+    );
+  });
+
+  it("fails for good, with the refusal as the reason, when the plain text can't be sent either", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+    mockSendPrivateReplyWithButton.mockRejectedValue(refusal());
+    mockSendPrivateReply.mockRejectedValue(replyUsedUp());
 
     await expect(getProcessor()(createMockJob())).rejects.toMatchObject({
       name: "UnrecoverableError",
     });
 
-    // The refusal used the comment's one private reply: no text retry.
-    expect(mockSendPrivateReply).not.toHaveBeenCalled();
-    expect(mockRecordButtonRefusal).toHaveBeenCalledWith(
-      account,
-      "comment private reply"
-    );
+    expect(mockRecordButtonRefusal).toHaveBeenCalledTimes(1);
+    expect(mockAwaitTypedReply).not.toHaveBeenCalled();
     expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           status: "FAILED",
           dmDeliveryUnconfirmed: false,
-          errorMessage: expect.stringContaining("doesn't follow you"),
+          errorMessage: expect.stringMatching(
+            /doesn't follow you[\s\S]*Plain text couldn't be sent in its place either/
+          ),
         }),
       })
     );
     expect(mockReleaseDMSlot).toHaveBeenCalled();
     expect(mockReleaseWorkspaceDMReservation).toHaveBeenCalled();
+  });
+
+  it("keeps an uncertain plain-text retry marked unconfirmed", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+    mockSendPrivateReplyWithButton.mockRejectedValue(refusal());
+    mockSendPrivateReply.mockRejectedValue(
+      new MetaApiError(1, undefined, "trace", "An unknown error has occurred. [code=1 sub=- type=OAuthException trace=trace]")
+    );
+
+    await expect(getProcessor()(createMockJob())).rejects.toBeDefined();
+
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ dmDeliveryUnconfirmed: true }),
+      })
+    );
+    expect(mockReleaseWorkspaceDMReservation).not.toHaveBeenCalled();
   });
 
   it("keeps sending buttons from accounts Instagram hasn't refused", async () => {

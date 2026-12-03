@@ -32,8 +32,11 @@ On some accounts Instagram refuses any message with a button (or a template
 or attachment) sent to someone who doesn't follow the account. Meta answers
 code 2 (sometimes 10), subcode 1545133, "Service temporarily unavailable". It
 is not temporary, and nothing is delivered: the person's thread stays empty.
-On a private reply the refusal also uses up the comment's one private reply,
-so a retry on that comment fails with 2534025.
+On a private reply the refusal usually uses up the comment's one private
+reply, so a retry fails with 2534025. Not always, though: when refused comments
+were first retried as plain text, 11 of 52 went through. So a refused private
+reply is retried once as plain text straight away; if that fails too, the
+refusal is what the DM log reports.
 
 The worker treats it as a confirmed rejection: the DM log says what happened,
 reservations are released and the job is not retried. Neither the polling sweep
