@@ -411,7 +411,7 @@ async function holdComment(
     status: { not: "SENT" as const },
     dmDeliveryUnconfirmed: ownsClaim,
     attempts: { lt: MAX_COMMENT_SEND_ATTEMPTS },
-    ...(job.data.retryRefusedDm ? {} : NOT_REFUSED_FOR_GOOD),
+    ...NOT_REFUSED_FOR_GOOD,
   };
   const clearClaim = ownsClaim ? { dmDeliveryUnconfirmed: false } : {};
 
@@ -555,12 +555,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     const alreadyDmd = existingLog?.status === "SENT";
     const alreadyPublicReplied = Boolean(existingLog?.publicReplySentAt);
-    // A refusal no retry can fix stays failed, unless this is the one-off
-    // retry of refusals older workers misfiled.
+    // A refusal no retry can fix stays failed.
     const refusedForGood =
       existingLog?.status === "FAILED" &&
-      hasPermanentSendRejection(existingLog.errorMessage) &&
-      !job.data.retryRefusedDm;
+      hasPermanentSendRejection(existingLog.errorMessage);
     const needsDm = !alreadyDmd && !existingLog?.dmDeliveryUnconfirmed &&
       !refusedForGood &&
       (existingLog?.attempts ?? 0) < MAX_COMMENT_SEND_ATTEMPTS;
@@ -842,9 +840,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     let claimed;
     try {
-      claimed = await claimCommentDelivery(automation.id, commentId, "dm", {
-        allowRefused: job.data.retryRefusedDm,
-      });
+      claimed = await claimCommentDelivery(automation.id, commentId, "dm");
     } catch (error) {
       if (rateLimit?.reserved) await releaseDMSlot(instagramAccountId);
       await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);

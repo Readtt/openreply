@@ -516,7 +516,7 @@ describe("DM Worker — Full Pipeline", () => {
     );
   });
 
-  it("never holds over a DM Instagram refused for good, except for the one-off retry", async () => {
+  it("never holds over a DM Instagram refused for good", async () => {
     const rateLimited = {
       allowed: false,
       currentCount: 190,
@@ -536,9 +536,6 @@ describe("DM Worker — Full Pipeline", () => {
       NOT_REFUSED_FOR_GOOD
     );
 
-    mockPrisma.dmLog.updateMany.mockClear();
-    await processor(createMockJob({ ...mockJobData, retryRefusedDm: true }));
-    expect(mockPrisma.dmLog.updateMany.mock.calls[0][0].where).not.toHaveProperty("AND");
   });
 
   it("should skip with SKIPPED_RATE_LIMIT after max requeue attempts", async () => {
@@ -2591,20 +2588,6 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
       expect(mockSendPrivateReply).not.toHaveBeenCalled();
       expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
       expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
-    });
-
-    it("gets the one-off retry of misfiled refusals, as plain text", async () => {
-      mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
-      mockPrisma.dmLog.findUnique.mockResolvedValue(refusedLog);
-      mockRefusesButtons.mockResolvedValue(true);
-      mockGetUserFollowStatus.mockResolvedValue(null);
-
-      await getProcessor()(
-        createMockJob({ ...mockJobData, retryRefusedDm: true })
-      );
-
-      expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
-      expect(mockSendPrivateReply).toHaveBeenCalled();
     });
   });
 
