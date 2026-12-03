@@ -2,6 +2,7 @@ import { createDMWorker } from "@/lib/queue/dm-worker";
 import { recordWorkerHeartbeat } from "@/lib/ops/worker-health";
 import { reconcileComments } from "@/lib/polling/comment-reconciler";
 import { attachPendingNextReels } from "@/lib/automation/attach-next-reel";
+import { retryMisfiledRefusals } from "@/lib/queue/retry-misfiled-refusals";
 import os from "node:os";
 
 const worker = createDMWorker();
@@ -46,6 +47,21 @@ async function poll() {
 
 // Kick off one sweep shortly after boot, then on a fixed interval.
 setTimeout(() => void poll(), 10_000);
+
+// Refile refusals older workers logged as unconfirmed, and retry the ones
+// Instagram still allows a private reply for. A no-op once they are refiled.
+setTimeout(() => {
+  retryMisfiledRefusals()
+    .then((result) => {
+      if (result.refiled > 0) {
+        console.log("[DM Worker] Refiled button refusals:", result);
+      }
+    })
+    .catch((error) => {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error("[DM Worker] Refiling button refusals failed:", message);
+    });
+}, 5_000);
 const pollTimer = setInterval(() => void poll(), POLL_INTERVAL_MS);
 
 async function shutdown(signal: string) {

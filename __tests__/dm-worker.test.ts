@@ -16,6 +16,11 @@ const {
   mockQueueAdd,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
+  mockRefusesButtons,
+  mockRecordButtonRefusal,
+  mockAwaitTypedReply,
+  mockPendingTypedReplies,
+  mockClearTypedReply,
 } = vi.hoisted(() => ({
   mockPrisma: {
     zernioConnection: { findUnique: vi.fn() },
@@ -53,6 +58,11 @@ const {
   mockQueueAdd: vi.fn(),
   mockReserveWorkspaceDMSend: vi.fn(),
   mockReleaseWorkspaceDMReservation: vi.fn(),
+  mockRefusesButtons: vi.fn(),
+  mockRecordButtonRefusal: vi.fn(),
+  mockAwaitTypedReply: vi.fn(),
+  mockPendingTypedReplies: vi.fn(),
+  mockClearTypedReply: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({
@@ -70,14 +80,16 @@ vi.mock("@/lib/meta/client", () => ({
   sendCommentReply: vi.fn(),
   MetaApiError: class MetaApiError extends Error {
     code: number;
+    subcode: number | undefined;
     constructor(
       code: number,
-      _subcode: number | undefined,
+      subcode: number | undefined,
       _fbTraceId: string | undefined,
       message: string
     ) {
       super(message);
       this.code = code;
+      this.subcode = subcode;
       this.name = "MetaApiError";
     }
   },
@@ -87,6 +99,17 @@ vi.mock("@/lib/meta/client", () => ({
   RateLimitError: class RateLimitError extends Error {
     name = "RateLimitError";
   },
+}));
+
+vi.mock("@/lib/instagram/non-follower-buttons", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/lib/instagram/non-follower-buttons")
+  >()),
+  refusesButtonsToNonFollowers: mockRefusesButtons,
+  recordButtonRefusal: mockRecordButtonRefusal,
+  awaitTypedReply: mockAwaitTypedReply,
+  pendingTypedReplies: mockPendingTypedReplies,
+  clearTypedReply: mockClearTypedReply,
 }));
 
 vi.mock("@/lib/meta/oauth", () => ({
@@ -289,6 +312,11 @@ beforeEach(() => {
     message_id: "msg_006",
   });
   mockGetUserFollowStatus.mockResolvedValue(true);
+  mockRefusesButtons.mockResolvedValue(false);
+  mockRecordButtonRefusal.mockResolvedValue(undefined);
+  mockAwaitTypedReply.mockResolvedValue(undefined);
+  mockPendingTypedReplies.mockResolvedValue([]);
+  mockClearTypedReply.mockResolvedValue(undefined);
 });
 
 describe("DM Worker — comments left on an ad", () => {
@@ -1763,4 +1791,258 @@ it("retains the public reply claim if sending succeeded but its log write failed
   await process({ ...createMockJob(), id: "next-poll" });
   expect(sendCommentReply).toHaveBeenCalledTimes(1);
   expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+});
+
+describe("DM Worker — buttons Instagram refuses to non-followers", () => {
+  // What Meta answers, word for word, apart from the trace id.
+  const refusal = () =>
+    new MetaApiError(
+      2,
+      1545133,
+      "trace",
+      "Service temporarily unavailable (/v25.0/ig_456/messages) [code=2 sub=1545133 type=OAuthException trace=trace]"
+    );
+  const links = [
+    { slug: "abc123", label: null, destinationUrl: "https://example.com" },
+  ];
+  const openingGated = {
+    ...mockAutomation,
+    openingDmEnabled: true,
+    openingDmMessage: "Hey {username}, tap below",
+    openingDmButtonLabel: "send me the link",
+    requireFollow: true,
+    trackedLinks: links,
+  };
+  const account = { instagramId: "ig_456", workspaceId: "workspace_123" };
+
+  function createMockMessageJob(messageText: string) {
+    return {
+      name: "process-message",
+      data: {
+        instagramAccountId: "ig_456",
+        messageId: "mid_typed",
+        messageText,
+        senderId: "commenter_999",
+      },
+      id: "message_job_typed",
+      attemptsMade: 0,
+    };
+  }
+
+  it("fails a refused private reply for good instead of calling it unconfirmed", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+    mockSendPrivateReplyWithButton.mockRejectedValue(refusal());
+
+    await expect(getProcessor()(createMockJob())).rejects.toMatchObject({
+      name: "UnrecoverableError",
+    });
+
+    // The refusal used the comment's one private reply: no text retry.
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockRecordButtonRefusal).toHaveBeenCalledWith(
+      account,
+      "comment private reply"
+    );
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: "FAILED",
+          dmDeliveryUnconfirmed: false,
+          errorMessage: expect.stringContaining("doesn't follow you"),
+        }),
+      })
+    );
+    expect(mockReleaseDMSlot).toHaveBeenCalled();
+    expect(mockReleaseWorkspaceDMReservation).toHaveBeenCalled();
+  });
+
+  it("keeps sending buttons from accounts Instagram hasn't refused", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockRefusesButtons).toHaveBeenCalledWith(account);
+    expect(mockSendPrivateReplyWithButton).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+  });
+
+  it("sends the opening DM as text that asks for a reply once the account has been refused", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+    mockRefusesButtons.mockResolvedValue(true);
+    // Before any conversation, Instagram won't say whether someone follows.
+    mockGetUserFollowStatus.mockResolvedValue(null);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+    expect(mockSendPrivateReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "comment_555",
+      'Hey commenter_user, tap below\n\nReply "send me the link" to continue.'
+    );
+    expect(mockAwaitTypedReply).toHaveBeenCalledWith({
+      instagramAccountId: "ig_456",
+      userId: "commenter_999",
+      automationId: "auto_789",
+      payload: "followcheck:auto_789:open",
+    });
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "SENT" }),
+      })
+    );
+  });
+
+  it("still sends the button to a confirmed follower", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+    mockRefusesButtons.mockResolvedValue(true);
+    mockGetUserFollowStatus.mockResolvedValue(true);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendPrivateReplyWithButton).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockAwaitTypedReply).not.toHaveBeenCalled();
+  });
+
+  it("sends the follow prompt as text, reusing the follow check it already made", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, requireFollow: true, trackedLinks: links },
+    ]);
+    mockRefusesButtons.mockResolvedValue(true);
+    mockGetUserFollowStatus.mockResolvedValue(false);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockGetUserFollowStatus).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+    expect(mockSendPrivateReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "comment_555",
+      expect.stringMatching(/\n\nReply "i'm following" to continue\.$/)
+    );
+    expect(mockAwaitTypedReply).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: "followcheck:auto_789" })
+    );
+  });
+
+  it("sends links inline instead of as buttons", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, trackedLinks: links },
+    ]);
+    mockRefusesButtons.mockResolvedValue(true);
+    mockGetUserFollowStatus.mockResolvedValue(null);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
+    expect(mockSendPrivateReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "comment_555",
+      expect.stringContaining(
+        `/r/abc123?r=${hashRecipientId("commenter_999")}`
+      )
+    );
+    // The links were the point; there is nothing to wait for.
+    expect(mockAwaitTypedReply).not.toHaveBeenCalled();
+  });
+
+  it("falls back to text links when a link DM is refused", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue({
+      ...mockAutomation,
+      trackedLinks: links,
+    });
+    mockSendDirectMessageWithLinkButton.mockRejectedValue(refusal());
+
+    await getProcessor()(createMockPostbackJob());
+
+    expect(mockRecordButtonRefusal).toHaveBeenCalledWith(
+      account,
+      "postback link DM"
+    );
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      expect.stringContaining("/r/abc123")
+    );
+  });
+
+  it("sends a refused follow prompt DM as text and waits for a typed reply", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue({
+      ...mockAutomation,
+      requireFollow: true,
+      trackedLinks: [],
+    });
+    mockGetUserFollowStatus.mockResolvedValue(false);
+    mockSendDirectMessageWithButton.mockRejectedValue(refusal());
+
+    await getProcessor()(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "followcheck:auto_789:open",
+      })
+    );
+
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      expect.stringMatching(/\n\nReply "i'm following" to continue\.$/)
+    );
+    expect(mockAwaitTypedReply).toHaveBeenCalledWith({
+      instagramAccountId: "ig_456",
+      userId: "commenter_999",
+      automationId: "auto_789",
+      payload: "followcheck:auto_789",
+    });
+  });
+
+  it("continues the button's flow when someone types a reply to a text prompt", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    const wait = {
+      automationId: "auto_789",
+      payload: "followcheck:auto_789:open",
+      sentAt: "1700000000000",
+    };
+    mockPendingTypedReplies.mockResolvedValue([wait]);
+
+    await getProcessor()(createMockMessageJob("send me the link"));
+
+    expect(mockPendingTypedReplies).toHaveBeenCalledWith(
+      "ig_456",
+      "commenter_999"
+    );
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-postback",
+      expect.objectContaining({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "followcheck:auto_789:open",
+        mid: "typed-reply:auto_789:1700000000000",
+      }),
+      { jobId: "typed_reply_auto_789_commenter_999_1700000000000" }
+    );
+    expect(mockClearTypedReply).toHaveBeenCalledWith(
+      "ig_456",
+      "commenter_999",
+      wait
+    );
+  });
+
+  it("leaves the wait in place when continuing fails, so the next message can", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    mockPendingTypedReplies.mockResolvedValue([
+      { automationId: "auto_789", payload: "reveal:auto_789:open", sentAt: "1" },
+    ]);
+    mockQueueAdd.mockRejectedValueOnce(new Error("Redis unavailable"));
+
+    await getProcessor()(createMockMessageJob("hi"));
+
+    expect(mockClearTypedReply).not.toHaveBeenCalled();
+  });
 });

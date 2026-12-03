@@ -25,3 +25,28 @@ durable postback claim so redelivering the same tap cannot send it again.
 
 No campaign is paused by this policy. New comments continue through the normal
 flow. No schema migration is required.
+
+## Buttons refused to non-followers (subcode 1545133)
+
+On some accounts Instagram refuses any message with a button (or a template
+or attachment) sent to someone who doesn't follow the account. Meta answers
+code 2 (sometimes 10), subcode 1545133, "Service temporarily unavailable". It
+is not temporary, and nothing is delivered: the person's thread stays empty.
+On a private reply the refusal also uses up the comment's one private reply,
+so a retry on that comment fails with 2534025.
+
+The worker treats it as a confirmed rejection: the DM log says what happened,
+reservations are released and the job is not retried. It also records an
+operational event, and for 30 days afterwards that account's first message to
+anyone not confirmed as a follower goes out as plain text:
+
+- link buttons become the links written out;
+- an opening DM or follow prompt becomes its text plus `Reply "<button label>"
+  to continue.`, and the person's next message stands in for the tap (the
+  wait is kept in Redis for 7 days under `typed-reply:<account>:<user>`).
+
+Instagram can't say whether a first-time commenter follows (it answers "User
+consent is required"), so in practice every first message from a refused
+account is plain text. Direct messages, which have no one-shot limit, fall back
+to plain text when a button is refused. After 30 days without a refusal a
+button is tried again.
