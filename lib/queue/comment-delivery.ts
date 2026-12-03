@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db/client";
+import { NOT_REFUSED_FOR_GOOD } from "@/lib/instagram/delivery-errors";
 
 export const MAX_COMMENT_SEND_ATTEMPTS = 3;
 
@@ -18,6 +19,7 @@ export async function claimCommentDelivery(
             status: { not: "SENT" as const },
             dmDeliveryUnconfirmed: false,
             attempts: { lt: MAX_COMMENT_SEND_ATTEMPTS },
+            ...NOT_REFUSED_FOR_GOOD,
           }
         : { publicReplySentAt: null, publicReplyDeliveryUnconfirmed: false }),
     },

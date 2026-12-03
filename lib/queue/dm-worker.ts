@@ -3,6 +3,7 @@ import {
   hasLegacyUnconfirmedDelivery,
   hasPermanentSendRejection,
   isConfirmedSendRejection,
+  NOT_REFUSED_FOR_GOOD,
   isDeliveryUnconfirmed,
   isNonFollowerButtonRefusal,
   isPermanentSendRejection,
@@ -51,7 +52,16 @@ import {
   type InstagramContext,
 } from "@/lib/instagram/provider";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
-import { reserveDMSlot, releaseDMSlot } from "@/lib/utils/rate-limiter";
+import {
+  ACCOUNT_BLOCK_PAUSE_MS,
+  pauseDMSends,
+  recordDelivery,
+  recordThreadRefusal,
+  releaseHeldSlot,
+  reserveDMSlot,
+  releaseDMSlot,
+  type RateLimitResult,
+} from "@/lib/utils/rate-limiter";
 import {
   releaseWorkspaceDMReservation,
   reserveWorkspaceDMSend,
@@ -135,6 +145,23 @@ const NON_TEMPLATE_REJECTIONS = [
   /invalid for a private reply/i,
   /requested user cannot be found/i,
 ];
+
+// Code 100, subcode 2534001: "the thread owner has archived or deleted this
+// conversation". Instagram gives this same answer when one commenter has
+// closed their DMs and when it refuses every new conversation from the account
+// (observed twice for hours on a busy reel, at about 134 and 85 private replies
+// an hour). recordThreadRefusal tells the two apart by counting refusals across
+// commenters.
+function isThreadRefusal(error: unknown): boolean {
+  return (
+    error instanceof MetaApiError &&
+    (error.subcode === 2534001 ||
+      /thread owner has archived or deleted this conversation/i.test(error.message))
+  );
+}
+
+const ACCOUNT_BLOCK_HOLD_MESSAGE =
+  "Instagram is refusing new conversations from this account (an account-wide block, not this commenter); DM held until it lifts";
 
 function isTemplateRejection(error: unknown): boolean {
   if (
@@ -362,6 +389,90 @@ function connectionScope(data: DmQueueJob) {
   return data.accountConnectionId ? { instagramAccountId: data.accountConnectionId } : {};
 }
 
+// A comment the rate limiter will not send now: queue it again for when it may,
+// or log it as skipped once it has been held too often. Returns true when it
+// was queued again; that job runs every matching campaign, so the caller must
+// not hold the comment a second time for another one.
+//
+// The write is conditional, so a duplicate job can never overwrite a DM another
+// job already sent or is sending. ownsClaim: this job's own claim is in flight
+// (the send was refused), so it clears the unconfirmed flag the claim set.
+async function holdComment(
+  job: Job<ProcessCommentJob>,
+  automationId: string,
+  matchedKeyword: string | null,
+  rateLimit: RateLimitResult,
+  { heldMessage, ownsClaim = false }: { heldMessage?: string; ownsClaim?: boolean } = {}
+): Promise<boolean> {
+  const { instagramAccountId, commentId } = job.data;
+  const where = {
+    automationId,
+    commentId,
+    status: { not: "SENT" as const },
+    dmDeliveryUnconfirmed: ownsClaim,
+    attempts: { lt: MAX_COMMENT_SEND_ATTEMPTS },
+    ...NOT_REFUSED_FOR_GOOD,
+  };
+  const clearClaim = ownsClaim ? { dmDeliveryUnconfirmed: false } : {};
+
+  if (rateLimit.shouldSkip) {
+    await prisma.dmLog.updateMany({
+      where,
+      data: {
+        status: "SKIPPED_RATE_LIMIT",
+        matchedKeyword,
+        errorMessage:
+          "Instagram DM rate limit reached (hourly cap, or Instagram throttling the account)",
+        ...clearClaim,
+      },
+    });
+    return false;
+  }
+
+  const held = await prisma.dmLog.updateMany({
+    where,
+    data: {
+      status: "PENDING",
+      matchedKeyword,
+      errorMessage:
+        heldMessage ??
+        (rateLimit.slotAt
+          ? "Waiting for its send slot (comment DMs are paced); retry scheduled"
+          : "Rate limited (hourly cap, or Instagram throttling the account); retry scheduled"),
+      ...clearClaim,
+    },
+  });
+  if (held.count !== 1) {
+    // Nothing to hold (sent, claimed, or out of tries): give the slot back.
+    if (rateLimit.slotAt) {
+      await releaseHeldSlot(instagramAccountId, commentId, rateLimit.slotAt).catch(
+        () => {}
+      );
+    }
+    return false;
+  }
+  // Another job already holds this comment's slot and will send it.
+  if (rateLimit.duplicate) return true;
+
+  const requeueAttempt = (job.data.requeueAttempt ?? 0) + 1;
+  await getDMQueue().add(
+    "process-comment",
+    { ...job.data, requeueAttempt, slotAt: rateLimit.slotAt },
+    {
+      delay: rateLimit.requeueDelayMs,
+      // One id per slot for a paced hold: a fixed id could match a job kept from
+      // an earlier hold of the same comment, and BullMQ would drop the add.
+      // The block path's hold must never be dropped as a duplicate either.
+      jobId: rateLimit.slotAt
+        ? `comment_${instagramAccountId}_${commentId}_slot_${rateLimit.slotAt}`
+        : ownsClaim
+          ? `comment_${instagramAccountId}_${commentId}_block_${Date.now()}`
+          : `comment_${instagramAccountId}_${commentId}_retry_${requeueAttempt}`,
+    }
+  );
+  return true;
+}
+
 async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
   const {
     instagramAccountId,
@@ -406,6 +517,11 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     orderBy: { createdAt: "asc" },
   });
 
+  // Set once this job has left the comment's DM to another job: it was held for
+  // later (the requeued job runs every campaign again) or another job already
+  // holds its slot. Public replies still go out for the remaining campaigns.
+  let dmDeferred = false;
+
   for (const automation of automations) {
     // "Any word" campaigns fire on every comment; otherwise require a keyword hit.
     const matchResult = automation.matchAnyWord
@@ -439,12 +555,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     const alreadyDmd = existingLog?.status === "SENT";
     const alreadyPublicReplied = Boolean(existingLog?.publicReplySentAt);
-    // A refusal no retry can fix stays failed, unless this is the one-off
-    // retry of refusals older workers misfiled.
+    // A refusal no retry can fix stays failed.
     const refusedForGood =
       existingLog?.status === "FAILED" &&
-      hasPermanentSendRejection(existingLog.errorMessage) &&
-      !job.data.retryRefusedDm;
+      hasPermanentSendRejection(existingLog.errorMessage);
     const needsDm = !alreadyDmd && !existingLog?.dmDeliveryUnconfirmed &&
       !refusedForGood &&
       (existingLog?.attempts ?? 0) < MAX_COMMENT_SEND_ATTEMPTS;
@@ -591,7 +705,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     // DM already sent on an earlier pass; the public reply retry above was all
     // this run needed. Don't re-send the DM.
-    if (!needsDm) continue;
+    if (!needsDm || dmDeferred) continue;
 
     // Meta allows exactly ONE private reply per comment, ever — across every
     // campaign. When several campaigns match the same comment (duplicated
@@ -642,7 +756,12 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     let rateLimit;
     try {
-      rateLimit = await reserveDMSlot(instagramAccountId, requeueAttempt);
+      rateLimit = await reserveDMSlot(
+        instagramAccountId,
+        requeueAttempt,
+        job.data.slotAt,
+        commentId
+      );
     } catch (error) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
@@ -668,52 +787,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         automation.workspaceId,
         usage.periodStart
       );
-
-      if (rateLimit.shouldSkip) {
-        await prisma.dmLog.update({
-          where: {
-            automationId_commentId: {
-              automationId: automation.id,
-              commentId,
-            },
-          },
-          data: {
-            status: "SKIPPED_RATE_LIMIT",
-            matchedKeyword: matchResult.matchedKeyword,
-            errorMessage: "Hourly Instagram DM rate limit reached",
-          },
-        });
-        continue;
-      }
-
-      if (rateLimit.shouldRequeue) {
-        await prisma.dmLog.update({
-          where: {
-            automationId_commentId: {
-              automationId: automation.id,
-              commentId,
-            },
-          },
-          data: {
-            status: "PENDING",
-            matchedKeyword: matchResult.matchedKeyword,
-            errorMessage: "Hourly rate limit hit; retry scheduled",
-          },
-        });
-
-        await getDMQueue().add(
-          "process-comment",
-          {
-            ...job.data,
-            requeueAttempt: requeueAttempt + 1,
-          },
-          {
-            delay: rateLimit.requeueDelayMs,
-            jobId: `comment_${instagramAccountId}_${commentId}_retry_${requeueAttempt + 1}`,
-          }
-        );
-        continue;
-      }
+      dmDeferred =
+        rateLimit.duplicate ||
+        (await holdComment(job, automation.id, matchResult.matchedKeyword, rateLimit));
+      continue;
     }
 
     // With an opening DM, the private reply is a button message; tapping it
@@ -743,9 +820,9 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     }
 
     // Instagram refuses a button as the first message to someone who doesn't
-    // follow some accounts, and the refusal uses up the comment's one private
-    // reply. Once this account has been refused, anyone not confirmed as a
-    // follower gets the message as plain text (see non-follower-buttons.ts).
+    // follow some accounts, and the refusal often uses up the comment's one
+    // private reply. Once this account has been refused, anyone not confirmed
+    // as a follower gets the message as plain text (see non-follower-buttons.ts).
     let plainTextFirst = false;
     if (
       accessToken.provider === "META" &&
@@ -774,6 +851,25 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
       continue;
     }
+    // Instagram refused a button to this person: note it, then send the
+    // plain-text version. The refusal doesn't always use up the comment's one
+    // private reply; plain text sent later reached 11 of the first 52 refused.
+    let refusalRecorded = false;
+    const retryRefusedAsText = async (
+      buttonError: unknown,
+      sendText: () => Promise<void>
+    ) => {
+      refusalRecorded = true;
+      await recordButtonRefusal(refusalAccount(automation), "comment private reply");
+      try {
+        await sendText();
+      } catch (fallbackError) {
+        // Refused again, or the reply is used up: the refusal is the story.
+        if (isPermanentSendRejection(fallbackError)) throw buttonError;
+        throw classifySendError(fallbackError);
+      }
+    };
+
     // A button prompt as a private reply, or as plain text that asks for a
     // typed reply when this person can't be sent a button.
     const sendPromptPrivateReply = async (
@@ -781,25 +877,34 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       buttonTitle: string,
       payload: string
     ) => {
-      if (!plainTextFirst) {
-        await sendPrivateReplyWithButton({
+      const sendText = async () => {
+        await sendPrivateReply({
           context: accessToken,
           instagramAccountId: automation.instagramAccount.instagramId,
           commentId: commentId,
-          text,
-          buttonTitle,
-          payload,
+          message: withTypedReplyHint(text, buttonTitle),
           postId: mediaId,
         });
-        return;
+      };
+      if (plainTextFirst) {
+        await sendText();
+      } else {
+        try {
+          await sendPrivateReplyWithButton({
+            context: accessToken,
+            instagramAccountId: automation.instagramAccount.instagramId,
+            commentId: commentId,
+            text,
+            buttonTitle,
+            payload,
+            postId: mediaId,
+          });
+          return;
+        } catch (buttonError) {
+          if (!isNonFollowerButtonRefusal(buttonError)) throw buttonError;
+          await retryRefusedAsText(buttonError, sendText);
+        }
       }
-      await sendPrivateReply({
-        context: accessToken,
-        instagramAccountId: automation.instagramAccount.instagramId,
-        commentId: commentId,
-        message: withTypedReplyHint(text, buttonTitle),
-        postId: mediaId,
-      });
       await awaitTypedReply({
         instagramAccountId: automation.instagramAccount.instagramId,
         userId: commenterId,
@@ -877,10 +982,12 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             postId: mediaId,
           });
         } catch (buttonError) {
-          // Only a template rejection is worth retrying as text. Anything else
-          // (closed window, comment already replied to) fails the same way and
-          // would replace the real error with a misleading one.
-          if (!isTemplateRejection(buttonError)) throw buttonError;
+          // Only a template rejection or a refused button is worth retrying as
+          // text. Anything else (closed window, comment already replied to)
+          // fails the same way and would replace the real error with a
+          // misleading one.
+          const refused = isNonFollowerButtonRefusal(buttonError);
+          if (!refused && !isTemplateRejection(buttonError)) throw buttonError;
 
           console.log(
             "[DM Worker] Button template rejected, falling back to inline link:",
@@ -893,7 +1000,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             bodyText,
             hashRecipientId(commenterId)
           );
-          try {
+          const sendText = async () => {
             await sendPrivateReply({
               context: accessToken,
               instagramAccountId: automation.instagramAccount.instagramId,
@@ -901,8 +1008,15 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
               message: fallbackMessage,
               postId: mediaId,
             });
-          } catch (fallbackError) {
-            throw classifySendError(fallbackError);
+          };
+          if (refused) {
+            await retryRefusedAsText(buttonError, sendText);
+          } else {
+            try {
+              await sendText();
+            } catch (fallbackError) {
+              throw classifySendError(fallbackError);
+            }
           }
         }
       } else {
@@ -936,6 +1050,13 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           errorMessage: null,
         },
       });
+      // The account can still open conversations: start the refusal count again.
+      await recordDelivery(instagramAccountId).catch((recordError) =>
+        console.error(
+          "[DM Worker] Failed to record a delivery:",
+          formatError(recordError)
+        )
+      );
     } catch (error) {
       const sendError = classifySendError(error);
       // Retain reservations if the provider may have delivered the message.
@@ -944,16 +1065,110 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
       }
       const refusedButton = isNonFollowerButtonRefusal(sendError);
-      if (refusedButton) {
+      if (refusedButton && !refusalRecorded) {
         await recordButtonRefusal(refusalAccount(automation), "comment private reply");
+      }
+      // Meta is throttling the account: stop every queued comment for it from
+      // sending until the pause ends, instead of each one failing in turn and
+      // keeping the account throttled.
+      if (sendError instanceof RateLimitError) {
+        await pauseDMSends(instagramAccountId).catch((pauseError) =>
+          console.error(
+            "[DM Worker] Failed to pause sends after a rate limit:",
+            formatError(pauseError)
+          )
+        );
+      }
+      // Instagram refusing every new conversation from the account: pause it,
+      // and hold this comment for when the block lifts instead of dropping it.
+      // The refusals before the burst was recognised fail as usual; their
+      // retries come back during the pause and are held then. A comment
+      // refused on every try is still final, so one genuinely closed thread
+      // cannot keep the account paused.
+      const accountBlocked =
+        !delivered &&
+        isThreadRefusal(sendError) &&
+        (await recordThreadRefusal(instagramAccountId, commenterId).catch(
+          (recordError) => {
+            console.error(
+              "[DM Worker] Failed to record a thread refusal:",
+              formatError(recordError)
+            );
+            return false;
+          }
+        ));
+      if (accountBlocked) {
+        await pauseDMSends(instagramAccountId, ACCOUNT_BLOCK_PAUSE_MS).catch(
+          (pauseError) =>
+            console.error(
+              "[DM Worker] Failed to pause sends for an account block:",
+              formatError(pauseError)
+            )
+        );
+      }
+      // The count after this job's own claim, read fresh: another job may have
+      // claimed and been refused since existingLog was read.
+      const attemptsNow = accountBlocked
+        ? ((
+            await prisma.dmLog
+              .findUnique({
+                where: { automationId_commentId: { automationId: automation.id, commentId } },
+                select: { attempts: true },
+              })
+              .catch(() => null)
+          )?.attempts ?? (existingLog?.attempts ?? 0) + 1)
+        : MAX_COMMENT_SEND_ATTEMPTS;
+      if (accountBlocked && attemptsNow < MAX_COMMENT_SEND_ATTEMPTS) {
+        try {
+          // Taken during the pause, so the slot is after it (and spaced out
+          // from the other held comments when pacing is on).
+          let hold = await reserveDMSlot(instagramAccountId, requeueAttempt, 0, commentId);
+          // The pause did not take, or another job claims to hold the comment
+          // (it may be gone: its hold write can fail while this claim was in
+          // flight). Hold for the pause anyway, with no slot: a live job will
+          // make the requeued one a duplicate, which then steps aside.
+          if (hold.allowed || hold.duplicate) {
+            if (hold.reserved) await releaseDMSlot(instagramAccountId);
+            hold = {
+              ...hold,
+              allowed: false,
+              reserved: false,
+              duplicate: false,
+              shouldSkip: false,
+              shouldRequeue: true,
+              requeueDelayMs: ACCOUNT_BLOCK_PAUSE_MS,
+              slotAt: undefined,
+            };
+          }
+          const deferred = await holdComment(
+            job,
+            automation.id,
+            matchResult.matchedKeyword,
+            hold,
+            { heldMessage: ACCOUNT_BLOCK_HOLD_MESSAGE, ownsClaim: true }
+          );
+          if (deferred) {
+            dmDeferred = true;
+            console.warn(
+              `[DM Worker] Instagram is refusing new conversations from ${instagramAccountId}: comment DMs paused, comment ${commentId} held for ${Math.round(hold.requeueDelayMs / 60_000)} min`
+            );
+            continue;
+          }
+          // Not held (out of holds): it ends as a failure below.
+        } catch (holdError) {
+          console.error(
+            "[DM Worker] Failed to hold a comment during an account block:",
+            formatError(holdError)
+          );
+        }
       }
       await prisma.dmLog.update({
         where: { automationId_commentId: { automationId: automation.id, commentId } },
         data: {
           status: delivered ? "SENT" : "FAILED",
           ...(delivered ? { dmSentAt: new Date() } : {}),
-          errorMessage: refusedButton
-            ? `${formatError(sendError)} The refusal used up this comment's one private reply; from now on people not known to follow get plain text first.`
+          errorMessage: refusedButton && refusalRecorded
+            ? `${formatError(sendError)} Plain text couldn't be sent in its place either, so this comment can't get a private reply. From now on people not known to follow get plain text first.`
             : formatError(sendError),
           dmDeliveryUnconfirmed: isDeliveryUnconfirmed(sendError),
         },

@@ -13,6 +13,10 @@ const {
   mockMatchKeywords,
   mockReserveDMSlot,
   mockReleaseDMSlot,
+  mockPauseDMSends,
+  mockRecordThreadRefusal,
+  mockRecordDelivery,
+  mockReleaseHeldSlot,
   mockQueueAdd,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
@@ -55,6 +59,10 @@ const {
   mockMatchKeywords: vi.fn(),
   mockReserveDMSlot: vi.fn(),
   mockReleaseDMSlot: vi.fn(),
+  mockPauseDMSends: vi.fn(),
+  mockRecordThreadRefusal: vi.fn(),
+  mockRecordDelivery: vi.fn(),
+  mockReleaseHeldSlot: vi.fn(),
   mockQueueAdd: vi.fn(),
   mockReserveWorkspaceDMSend: vi.fn(),
   mockReleaseWorkspaceDMReservation: vi.fn(),
@@ -123,6 +131,11 @@ vi.mock("@/lib/utils/keyword-matcher", () => ({
 vi.mock("@/lib/utils/rate-limiter", () => ({
   reserveDMSlot: mockReserveDMSlot,
   releaseDMSlot: mockReleaseDMSlot,
+  pauseDMSends: mockPauseDMSends,
+  recordThreadRefusal: mockRecordThreadRefusal,
+  recordDelivery: mockRecordDelivery,
+  releaseHeldSlot: mockReleaseHeldSlot,
+  ACCOUNT_BLOCK_PAUSE_MS: 1_800_000,
 }));
 
 vi.mock("@/lib/billing/usage", () => ({
@@ -164,6 +177,7 @@ import { MetaApiError, RateLimitError } from "@/lib/meta/client";
 import { createDMWorker } from "../lib/queue/dm-worker";
 import { getRedisConnection } from "@/lib/queue/client";
 import { hashRecipientId } from "@/lib/tracking/server";
+import { NOT_REFUSED_FOR_GOOD } from "@/lib/instagram/delivery-errors";
 
 const usagePeriodStart = new Date("2026-05-01T00:00:00.000Z");
 
@@ -286,6 +300,10 @@ beforeEach(() => {
     reserved: true,
   });
   mockReleaseDMSlot.mockResolvedValue(0);
+  mockPauseDMSends.mockResolvedValue(undefined);
+  mockRecordThreadRefusal.mockResolvedValue(false);
+  mockRecordDelivery.mockResolvedValue(undefined);
+  mockReleaseHeldSlot.mockResolvedValue(undefined);
   mockReleaseWorkspaceDMReservation.mockResolvedValue({ count: 1 });
   mockSendPrivateReply.mockResolvedValue({
     recipient_id: "commenter_999",
@@ -319,6 +337,13 @@ beforeEach(() => {
   mockClearTypedReply.mockResolvedValue(undefined);
 });
 
+
+// An account connected through Instagram Login, as every pre-Unified-login row
+// is: the worker hands its decrypted token to the Meta client with its login.
+const META_AUTH = expect.objectContaining({
+  accessToken: "decrypted_token",
+  unifiedLogin: false,
+});
 describe("DM Worker — comments left on an ad", () => {
   it("also matches the organic post the ad was created from", async () => {
     const processor = getProcessor();
@@ -383,12 +408,12 @@ describe("DM Worker — Full Pipeline", () => {
       true
     );
     expect(mockReserveWorkspaceDMSend).toHaveBeenCalledWith("workspace_123");
-    expect(mockReserveDMSlot).toHaveBeenCalledWith("ig_456", 0);
+    expect(mockReserveDMSlot).toHaveBeenCalledWith("ig_456", 0, undefined, "comment_555");
     // A successful send keeps its slot; the release path is failure-only.
     expect(mockReleaseDMSlot).not.toHaveBeenCalled();
     expect(mockDecryptToken).toHaveBeenCalledWith("encrypted_token_abc");
     expect(mockSendPrivateReply).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "comment_555",
       "Hey commenter_user! Here is the link: https://example.com"
@@ -491,6 +516,28 @@ describe("DM Worker — Full Pipeline", () => {
     );
   });
 
+  it("never holds over a DM Instagram refused for good", async () => {
+    const rateLimited = {
+      allowed: false,
+      currentCount: 190,
+      remainingDMs: 0,
+      shouldRequeue: true,
+      requeueDelayMs: 1800000,
+      shouldSkip: false,
+      reserved: false,
+    };
+    mockReserveDMSlot.mockResolvedValue(rateLimited);
+    const processor = getProcessor();
+
+    await processor(createMockJob());
+    // The hold write itself leaves out refused rows, so a job that read the log
+    // before the refusal was written can't turn it back into a pending DM.
+    expect(mockPrisma.dmLog.updateMany.mock.calls[0][0].where).toMatchObject(
+      NOT_REFUSED_FOR_GOOD
+    );
+
+  });
+
   it("should skip with SKIPPED_RATE_LIMIT after max requeue attempts", async () => {
     mockReserveDMSlot.mockResolvedValue({
       allowed: false,
@@ -509,7 +556,7 @@ describe("DM Worker — Full Pipeline", () => {
       "workspace_123",
       usagePeriodStart
     );
-    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+    expect(mockPrisma.dmLog.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ status: "SKIPPED_RATE_LIMIT" }),
       })
@@ -581,7 +628,7 @@ describe("DM Worker — Full Pipeline", () => {
     await processor(createMockJob(jobDataWithoutName as typeof mockJobData));
 
     expect(mockSendPrivateReply).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "comment_555",
       "Hey there! Here is the link: https://example.com"
@@ -617,7 +664,7 @@ describe("DM Worker — Full Pipeline", () => {
     // with the commenter's recipient token.
     const token = hashRecipientId(mockJobData.commenterId);
     expect(mockSendPrivateReplyWithLinkButton).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "comment_555",
       "Hey commenter_user! Here is the offer:",
@@ -652,7 +699,7 @@ describe("DM Worker — Full Pipeline", () => {
     // The follow prompt goes out with a `followcheck:` postback button; the
     // link is NOT delivered yet.
     expect(mockSendPrivateReplyWithButton).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "comment_555",
       "Follow me first commenter_user, then tap 👇",
@@ -689,7 +736,7 @@ describe("DM Worker — Full Pipeline", () => {
     // Confirmed follower: no prompt, link delivered right away.
     expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
     expect(mockSendPrivateReplyWithLinkButton).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "comment_555",
       "Hey commenter_user! Here is the offer:",
@@ -726,7 +773,7 @@ describe("DM Worker — Full Pipeline", () => {
 
     // Opening DM goes out first; its button routes into the follow check.
     expect(mockSendPrivateReplyWithButton).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "comment_555",
       "Hey commenter_user, welcome!",
@@ -764,7 +811,7 @@ describe("DM Worker — Full Pipeline", () => {
       },
     });
     expect(mockSendDirectMessage).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "commenter_999",
       "Hey commenter_user! Here is the link: https://example.com"
@@ -866,7 +913,7 @@ describe("DM Worker — Full Pipeline", () => {
     );
 
     expect(mockSendDirectMessage).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "commenter_999",
       "Hey commenter_user! Here is the link: https://example.com"
@@ -991,6 +1038,83 @@ describe("DM Worker — one private reply per comment", () => {
     );
   });
 
+  it("should fail an isolated thread refusal as before, but count it", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
+    mockSendPrivateReply.mockRejectedValue(
+      new MetaApiError(
+        100,
+        2534001,
+        undefined,
+        "The thread owner has archived or deleted this conversation, or the thread does not exist."
+      )
+    );
+
+    const processor = getProcessor();
+    await expect(processor(createMockJob())).rejects.toThrow(
+      "The thread owner has archived or deleted this conversation"
+    );
+
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "FAILED" }),
+      })
+    );
+    // Counted, in case it turns out to be part of an account-wide block.
+    expect(mockRecordThreadRefusal).toHaveBeenCalledWith("ig_456", "commenter_999");
+    expect(mockPauseDMSends).not.toHaveBeenCalled();
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+  });
+
+  it("should pause the account's sends when Meta rate limits a send", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
+    mockSendPrivateReply.mockRejectedValue(
+      new RateLimitError("The rate limit has exceeded. Please retry again after some time")
+    );
+
+    const processor = getProcessor();
+    await expect(processor(createMockJob())).rejects.toThrow("The rate limit has exceeded");
+
+    expect(mockPauseDMSends).toHaveBeenCalledWith("ig_456");
+    // A rate limit is not a verdict on the comment: it keeps its budget.
+    for (const [args] of mockPrisma.dmLog.update.mock.calls) {
+      expect(args.data).not.toHaveProperty("attempts");
+    }
+  });
+
+  it("should not pause the account for other send failures", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
+    mockSendPrivateReply.mockRejectedValue(
+      new MetaApiError(100, undefined, undefined, "The comment is invalid for a private reply")
+    );
+
+    const processor = getProcessor();
+    await expect(processor(createMockJob())).rejects.toThrow();
+    expect(mockPauseDMSends).not.toHaveBeenCalled();
+  });
+
+  it("should requeue for when the pause ends instead of sending", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
+    mockReserveDMSlot.mockResolvedValue({
+      allowed: false,
+      currentCount: 11,
+      remainingDMs: 0,
+      shouldRequeue: true,
+      requeueDelayMs: 600_000,
+      shouldSkip: false,
+      reserved: false,
+    });
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-comment",
+      expect.objectContaining({ requeueAttempt: 1 }),
+      expect.objectContaining({ delay: 600_000 })
+    );
+  });
+
   it("should still fall back to plain text when the button template itself is rejected", async () => {
     mockPrisma.automation.findMany.mockResolvedValue([
       {
@@ -1016,6 +1140,308 @@ describe("DM Worker — one private reply per comment", () => {
       expect.objectContaining({
         data: expect.objectContaining({ status: "SENT" }),
       })
+    );
+  });
+});
+
+describe("DM Worker — Instagram blocking the whole account", () => {
+  const threadRefusal = () =>
+    new MetaApiError(
+      100,
+      2534001,
+      undefined,
+      "The thread owner has archived or deleted this conversation, or the thread does not exist."
+    );
+  const heldAfterPause = {
+    allowed: false,
+    currentCount: 11,
+    remainingDMs: 0,
+    shouldRequeue: true,
+    requeueDelayMs: 1_800_000,
+    shouldSkip: false,
+    reserved: false,
+  };
+
+  it("holds a refused comment for after the block instead of dropping it", async () => {
+    // The worker re-reads the attempt count after the refusal.
+    mockPrisma.dmLog.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({ attempts: 1 });
+    mockSendPrivateReply.mockRejectedValue(threadRefusal());
+    mockRecordThreadRefusal.mockResolvedValue(true);
+    mockReserveDMSlot
+      .mockResolvedValueOnce({
+        allowed: true,
+        currentCount: 11,
+        remainingDMs: 179,
+        shouldRequeue: false,
+        requeueDelayMs: 0,
+        shouldSkip: false,
+        reserved: true,
+      })
+      .mockResolvedValueOnce(heldAfterPause);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockPauseDMSends).toHaveBeenCalledWith("ig_456", 1_800_000);
+    expect(mockReserveDMSlot).toHaveBeenLastCalledWith("ig_456", 0, 0, "comment_555");
+    expect(mockPrisma.dmLog.updateMany).toHaveBeenCalledWith({
+      // Only this job's own in-flight claim, never a sent DM.
+      where: expect.objectContaining({
+        commentId: "comment_555",
+        status: { not: "SENT" },
+        dmDeliveryUnconfirmed: true,
+      }),
+      data: expect.objectContaining({
+        status: "PENDING",
+        errorMessage: expect.stringContaining("account-wide block"),
+        // The claim marked it unconfirmed; a refusal proves nothing was sent.
+        dmDeliveryUnconfirmed: false,
+      }),
+    });
+    for (const [args] of mockPrisma.dmLog.update.mock.calls) {
+      expect(args.data).not.toHaveProperty("attempts");
+    }
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-comment",
+      expect.objectContaining({ commentId: "comment_555", requeueAttempt: 1 }),
+      expect.objectContaining({
+        delay: 1_800_000,
+        // Never dropped as a duplicate of a job kept from an earlier hold.
+        jobId: expect.stringMatching(/^comment_ig_456_comment_555_block_\d+$/),
+      })
+    );
+  });
+
+  it("still fails a comment refused on its last try, even during a block", async () => {
+    mockPrisma.dmLog.findUnique
+      .mockResolvedValueOnce({
+        id: "existing_log",
+        status: "FAILED",
+        attempts: 2,
+        dmDeliveryUnconfirmed: false,
+        publicReplySentAt: null,
+        publicReplyDeliveryUnconfirmed: false,
+        errorMessage: "earlier refusal",
+      })
+      .mockResolvedValueOnce({ attempts: 3 });
+    mockSendPrivateReply.mockRejectedValue(threadRefusal());
+    mockRecordThreadRefusal.mockResolvedValue(true);
+
+    const processor = getProcessor();
+    await expect(processor(createMockJob())).rejects.toThrow(
+      "The thread owner has archived or deleted this conversation"
+    );
+
+    // A genuinely closed thread must not keep the account paused for ever.
+    expect(mockPauseDMSends).toHaveBeenCalledWith("ig_456", 1_800_000);
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "FAILED" }),
+      })
+    );
+  });
+
+  it("starts the refusal count again on each delivered DM", async () => {
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockRecordDelivery).toHaveBeenCalledWith("ig_456");
+  });
+
+  it("uses the fresh attempt count, not the one read before the send", async () => {
+    // Another job claimed and was refused in between: this was the last try.
+    mockPrisma.dmLog.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({ attempts: 3 });
+    mockSendPrivateReply.mockRejectedValue(threadRefusal());
+    mockRecordThreadRefusal.mockResolvedValue(true);
+
+    const processor = getProcessor();
+    await expect(processor(createMockJob())).rejects.toThrow(
+      "The thread owner has archived or deleted this conversation"
+    );
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+  });
+
+  it("fails the comment as before when the refusal cannot be recorded", async () => {
+    mockSendPrivateReply.mockRejectedValue(threadRefusal());
+    mockRecordThreadRefusal.mockRejectedValue(new Error("redis down"));
+
+    const processor = getProcessor();
+    await expect(processor(createMockJob())).rejects.toThrow(
+      "The thread owner has archived or deleted this conversation"
+    );
+    expect(mockPauseDMSends).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "FAILED" }),
+      })
+    );
+  });
+
+  it("still holds for the pause length when the pause did not take", async () => {
+    mockPrisma.dmLog.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({ attempts: 1 });
+    mockSendPrivateReply.mockRejectedValue(threadRefusal());
+    mockRecordThreadRefusal.mockResolvedValue(true);
+    // Both reserves allowed: the hold path's reservation must be handed back too.
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockReleaseDMSlot).toHaveBeenCalledTimes(2);
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-comment",
+      expect.objectContaining({ requeueAttempt: 1 }),
+      expect.objectContaining({ delay: 1_800_000 })
+    );
+  });
+
+  it("holds for the pause even when another job claims to hold the comment", async () => {
+    mockPrisma.dmLog.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({ attempts: 1 });
+    mockSendPrivateReply.mockRejectedValue(threadRefusal());
+    mockRecordThreadRefusal.mockResolvedValue(true);
+    mockReserveDMSlot
+      .mockResolvedValueOnce({
+        allowed: true,
+        currentCount: 11,
+        remainingDMs: 179,
+        shouldRequeue: false,
+        requeueDelayMs: 0,
+        shouldSkip: false,
+        reserved: true,
+      })
+      .mockResolvedValueOnce({ ...heldAfterPause, shouldRequeue: false, duplicate: true });
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    // That job may be gone (its own hold write can fail while this claim was in
+    // flight), so this one is queued anyway, without a slot; if the other is
+    // alive, the requeued job becomes the duplicate and steps aside.
+    expect(mockPrisma.dmLog.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "PENDING", dmDeliveryUnconfirmed: false }),
+      })
+    );
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-comment",
+      expect.objectContaining({ slotAt: undefined }),
+      expect.objectContaining({ delay: 1_800_000 })
+    );
+  });
+});
+
+describe("DM Worker — paced comment DMs", () => {
+  it("queues a comment for its send slot", async () => {
+    mockReserveDMSlot.mockResolvedValue({
+      allowed: false,
+      currentCount: 11,
+      remainingDMs: 0,
+      shouldRequeue: true,
+      requeueDelayMs: 40_000,
+      shouldSkip: false,
+      reserved: false,
+      slotAt: 1_800_000_040_000,
+    });
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.updateMany).toHaveBeenCalledWith({
+      // A hold never overwrites a sent DM or another job's claim in flight.
+      where: expect.objectContaining({
+        status: { not: "SENT" },
+        dmDeliveryUnconfirmed: false,
+        // Never reopens a comment that has used all its tries.
+        attempts: { lt: 3 },
+      }),
+      data: expect.objectContaining({
+        status: "PENDING",
+        errorMessage: expect.stringContaining("paced"),
+      }),
+    });
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-comment",
+      expect.objectContaining({ requeueAttempt: 1, slotAt: 1_800_000_040_000 }),
+      expect.objectContaining({
+        delay: 40_000,
+        jobId: "comment_ig_456_comment_555_slot_1800000040000",
+      })
+    );
+  });
+
+  it("hands a job's slot back to the limiter when it returns", async () => {
+    const processor = getProcessor();
+    await processor(
+      createMockJob({ ...mockJobData, requeueAttempt: 1, slotAt: 1_800_000_040_000 })
+    );
+
+    expect(mockReserveDMSlot).toHaveBeenCalledWith(
+      "ig_456",
+      1,
+      1_800_000_040_000,
+      "comment_555"
+    );
+    expect(mockSendPrivateReply).toHaveBeenCalled();
+  });
+
+  const pacedHold = {
+    allowed: false,
+    currentCount: 11,
+    remainingDMs: 0,
+    shouldRequeue: true,
+    requeueDelayMs: 40_000,
+    shouldSkip: false,
+    reserved: false,
+    slotAt: 1_800_000_040_000,
+  };
+
+  it("holds a comment once even when two campaigns match it", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      mockAutomation,
+      { ...mockAutomation, id: "auto_790" },
+    ]);
+    mockReserveDMSlot.mockResolvedValue(pacedHold);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    // The requeued job runs every campaign again; a second copy would take a
+    // second slot and double again at every pause.
+    expect(mockReserveDMSlot).toHaveBeenCalledTimes(1);
+    expect(mockQueueAdd).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a duplicate job for a comment another job already holds", async () => {
+    mockReserveDMSlot.mockResolvedValue({
+      ...pacedHold,
+      shouldRequeue: false,
+      requeueDelayMs: 0,
+      duplicate: true,
+    });
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.updateMany).not.toHaveBeenCalled();
+    expect(mockReleaseWorkspaceDMReservation).toHaveBeenCalled();
+  });
+
+  it("does not queue again when the hold no longer applies to the row", async () => {
+    // Another job sent it, or claimed it, after this one read the log.
+    mockPrisma.dmLog.updateMany.mockResolvedValue({ count: 0 });
+    mockReserveDMSlot.mockResolvedValue(pacedHold);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    // No job waits for the slot, so later jobs must not be taken for duplicates.
+    expect(mockReleaseHeldSlot).toHaveBeenCalledWith(
+      "ig_456",
+      "comment_555",
+      1_800_000_040_000
     );
   });
 });
@@ -1061,7 +1487,7 @@ describe("DM Worker — DM keyword trigger", () => {
       })
     );
     expect(mockSendDirectMessage).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "commenter_999",
       "Hey commenter_user! Here is the link: https://example.com"
@@ -1144,7 +1570,7 @@ describe("DM Worker — DM keyword trigger", () => {
     await processor(createMockMessageJob());
 
     expect(mockSendDirectMessageWithButton).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "commenter_999",
       expect.any(String),
@@ -1608,7 +2034,7 @@ describe("DM Worker — follow-gate re-check", () => {
     // Tapping the opening DM is not a claim to follow, so there is nothing to
     // wait for: the follow prompt goes out now, not after the re-check delay.
     expect(mockSendDirectMessageWithButton).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "commenter_999",
       expect.any(String),
@@ -1646,7 +2072,7 @@ describe("DM Worker — follow re-check acknowledgement", () => {
     await getProcessor()(createMockPostbackJob(tap));
 
     expect(mockSendDirectMessage).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "commenter_999",
       "Dame unos segundos que lo verifico"
@@ -1829,31 +2255,117 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
     };
   }
 
-  it("fails a refused private reply for good instead of calling it unconfirmed", async () => {
+  const replyUsedUp = () =>
+    new MetaApiError(
+      100,
+      2534025,
+      "trace",
+      "The comment is invalid for a private reply (/v25.0/ig_456/messages) [code=100 sub=2534025 type=IGApiException trace=trace]"
+    );
+
+  it("sends a refused private reply again as plain text straight away", async () => {
     mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
     mockSendPrivateReplyWithButton.mockRejectedValue(refusal());
+
+    await getProcessor()(createMockJob());
+
+    expect(mockRecordButtonRefusal).toHaveBeenCalledTimes(1);
+    expect(mockRecordButtonRefusal).toHaveBeenCalledWith(
+      account,
+      "comment private reply"
+    );
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReply.mock.calls[0][3]).toBe(
+      'Hey commenter_user, tap below\n\nReply "send me the link" to continue.'
+    );
+    expect(mockAwaitTypedReply).toHaveBeenCalledWith({
+      instagramAccountId: "ig_456",
+      userId: "commenter_999",
+      automationId: "auto_789",
+      payload: "followcheck:auto_789:open",
+    });
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "SENT" }),
+      })
+    );
+  });
+
+  it("sends refused link buttons again as the links written out", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, trackedLinks: links },
+    ]);
+    mockSendPrivateReplyWithLinkButton.mockRejectedValue(refusal());
+
+    await getProcessor()(createMockJob());
+
+    expect(mockRecordButtonRefusal).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+    expect(mockSendPrivateReply.mock.calls[0][3]).toContain("/r/abc123");
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "SENT" }),
+      })
+    );
+  });
+
+  it("fails for good, with the refusal as the reason, when the plain text can't be sent either", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+    mockSendPrivateReplyWithButton.mockRejectedValue(refusal());
+    mockSendPrivateReply.mockRejectedValue(replyUsedUp());
 
     await expect(getProcessor()(createMockJob())).rejects.toMatchObject({
       name: "UnrecoverableError",
     });
 
-    // The refusal used the comment's one private reply: no text retry.
-    expect(mockSendPrivateReply).not.toHaveBeenCalled();
-    expect(mockRecordButtonRefusal).toHaveBeenCalledWith(
-      account,
-      "comment private reply"
-    );
+    expect(mockRecordButtonRefusal).toHaveBeenCalledTimes(1);
+    expect(mockAwaitTypedReply).not.toHaveBeenCalled();
     expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           status: "FAILED",
           dmDeliveryUnconfirmed: false,
-          errorMessage: expect.stringContaining("doesn't follow you"),
+          errorMessage: expect.stringMatching(
+            /doesn't follow you[\s\S]*Plain text couldn't be sent in its place either/
+          ),
         }),
       })
     );
     expect(mockReleaseDMSlot).toHaveBeenCalled();
     expect(mockReleaseWorkspaceDMReservation).toHaveBeenCalled();
+  });
+
+  it("doesn't claim a button was tried when only plain text was sent and refused", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+    mockRefusesButtons.mockResolvedValue(true);
+    mockGetUserFollowStatus.mockResolvedValue(null);
+    mockSendPrivateReply.mockRejectedValue(refusal());
+
+    await expect(getProcessor()(createMockJob())).rejects.toBeDefined();
+
+    expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+    const failed = mockPrisma.dmLog.update.mock.calls
+      .map(([args]) => args.data)
+      .find((data) => data.status === "FAILED");
+    expect(failed.errorMessage).toContain("doesn't follow you");
+    expect(failed.errorMessage).not.toContain("Plain text couldn't be sent");
+  });
+
+  it("keeps an uncertain plain-text retry marked unconfirmed", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
+    mockSendPrivateReplyWithButton.mockRejectedValue(refusal());
+    mockSendPrivateReply.mockRejectedValue(
+      new MetaApiError(1, undefined, "trace", "An unknown error has occurred. [code=1 sub=- type=OAuthException trace=trace]")
+    );
+
+    await expect(getProcessor()(createMockJob())).rejects.toBeDefined();
+
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ dmDeliveryUnconfirmed: true }),
+      })
+    );
+    expect(mockReleaseWorkspaceDMReservation).not.toHaveBeenCalled();
   });
 
   it("keeps sending buttons from accounts Instagram hasn't refused", async () => {
@@ -1876,7 +2388,7 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
 
     expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
     expect(mockSendPrivateReply).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "comment_555",
       'Hey commenter_user, tap below\n\nReply "send me the link" to continue.'
@@ -1918,7 +2430,7 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
     expect(mockGetUserFollowStatus).toHaveBeenCalledTimes(1);
     expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
     expect(mockSendPrivateReply).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "comment_555",
       expect.stringMatching(/\n\nReply "i'm following" to continue\.$/)
@@ -1939,7 +2451,7 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
 
     expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
     expect(mockSendPrivateReply).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "comment_555",
       expect.stringContaining(
@@ -1964,7 +2476,7 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
       "postback link DM"
     );
     expect(mockSendDirectMessage).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "commenter_999",
       expect.stringContaining("/r/abc123")
@@ -1989,7 +2501,7 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
     );
 
     expect(mockSendDirectMessage).toHaveBeenCalledWith(
-      "decrypted_token",
+      META_AUTH,
       "ig_456",
       "commenter_999",
       expect.stringMatching(/\n\nReply "i'm following" to continue\.$/)
@@ -2076,20 +2588,6 @@ describe("DM Worker — buttons Instagram refuses to non-followers", () => {
       expect(mockSendPrivateReply).not.toHaveBeenCalled();
       expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
       expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
-    });
-
-    it("gets the one-off retry of misfiled refusals, as plain text", async () => {
-      mockPrisma.automation.findMany.mockResolvedValue([openingGated]);
-      mockPrisma.dmLog.findUnique.mockResolvedValue(refusedLog);
-      mockRefusesButtons.mockResolvedValue(true);
-      mockGetUserFollowStatus.mockResolvedValue(null);
-
-      await getProcessor()(
-        createMockJob({ ...mockJobData, retryRefusedDm: true })
-      );
-
-      expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
-      expect(mockSendPrivateReply).toHaveBeenCalled();
     });
   });
 
