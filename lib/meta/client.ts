@@ -1003,3 +1003,49 @@ export async function debugToken(inputToken: string, accessToken: string) {
   const response = await fetch(url.toString());
   return handleResponse(response);
 }
+
+/**
+ * How many people of an account's audience are in each country, city or age
+ * group. "Reached" covers the last 30 days, which Instagram calls this_month.
+ *
+ * Requires `instagram_business_manage_insights` and 100 followers. Instagram
+ * names the 45 biggest groups and answers an empty set when it has no count.
+ */
+export async function getAudienceBreakdown(
+  auth: MetaAuth,
+  instagramAccountId: string,
+  metric: "reached_audience_demographics" | "follower_demographics",
+  breakdown: "country" | "city" | "age"
+): Promise<Array<[name: string, people: number]>> {
+  const url = new URL(`${instagramGraphBase(auth)}/${instagramAccountId}/insights`);
+  url.searchParams.set("metric", metric);
+  url.searchParams.set("period", "lifetime");
+  url.searchParams.set("metric_type", "total_value");
+  url.searchParams.set("breakdown", breakdown);
+  if (metric === "reached_audience_demographics")
+    url.searchParams.set("timeframe", "this_month");
+  url.searchParams.set("access_token", tokenOf(auth));
+
+  const { data } = await handleResponse<{
+    data: Array<{
+      total_value?: {
+        breakdowns?: Array<{
+          dimension_keys: string[];
+          results?: Array<{ dimension_values: string[]; value: number }>;
+        }>;
+      };
+    }>;
+  }>(await fetch(url.toString()));
+
+  return (data[0]?.total_value?.breakdowns ?? []).flatMap(
+    ({ dimension_keys, results = [] }) => {
+      const at = dimension_keys.indexOf(breakdown);
+      return results.map(
+        ({ dimension_values, value }): [string, number] => [
+          dimension_values[at],
+          value,
+        ]
+      );
+    }
+  );
+}

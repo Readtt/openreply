@@ -502,5 +502,16 @@
   "{name} Campaign Report": "Informe de la campaña {name}",
   "{type} post": "Publicación {type}",
   "”": "”",
-  "← Campaigns": "← Campañas"
+  "← Campaigns": "← Campañas",
+  "Where people are": "Dónde está la gente",
+  "Country": "País",
+  "City": "Ciudad",
+  "Age": "Edad",
+  "Reach, 30 days": "Alcance, 30 días",
+  "Zernio doesn't say where people are.": "Zernio no dice dónde está la gente.",
+  "Instagram only says this from 100 followers on.": "Instagram solo lo dice a partir de 100 seguidores.",
+  "Instagram only says this once 100 people were reached in 30 days.": "Instagram solo lo dice cuando se alcanzó a 100 personas en 30 días.",
+  "Instagram has no count yet of where the followers are.": "Instagram todavía no tiene el recuento de dónde están los seguidores.",
+  "Instagram doesn't share this with the permissions the account gave. Reconnect it to ask again.": "Instagram no comparte esto con los permisos que dio la cuenta. Vuelve a conectarla para pedirlos de nuevo.",
+  "Instagram didn't answer. Try again in a minute.": "Instagram no respondió. Inténtalo de nuevo en un minuto."
 }

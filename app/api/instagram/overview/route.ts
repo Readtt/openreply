@@ -14,6 +14,7 @@ import {
   getFollowerHistory,
   type FollowerHistoryPoint,
 } from "@/lib/reports/follower-history";
+import { getAudience, type Audience } from "@/lib/reports/audience";
 
 // Allow time for paginated media + per-post insight calls on larger accounts.
 export const maxDuration = 60;
@@ -76,6 +77,8 @@ export interface OverviewResponse {
    * limited to what has been snapshotted plus any 30-day insights backfill.
    */
   followerHistory: FollowerHistoryPoint[];
+  /** Where the account's people are: countries, cities and ages. */
+  audience: Audience;
   totals: {
     posts: number;
     views: number;
@@ -256,6 +259,7 @@ export async function GET(request: NextRequest) {
       insightsAvailable: insightsAvailable && !permissionDenied,
       followers,
       followerHistory,
+      audience: await getAudience(accessToken, followers),
       totals,
       posts,
     };
