@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { prisma } from "@/lib/db/client";
+import type { Audience } from "@/lib/reports/audience";
 import { createCampaignFields, updateAutomationSchema } from "@/lib/campaigns/schemas";
 import { getCampaign, getCampaignStats, listCampaigns } from "./campaigns";
 import { requireScope, type ServiceContext } from "./auth";
@@ -222,16 +223,16 @@ const tools: Tool[] = [
   {
     name: "get_instagram_overview", title: "Get Instagram overview", scope: "instagram:read", user: true, annotations: READ_INSTAGRAM,
     input: z.object({ instagram_account_id: accountId, post_count: z.number().int().min(1).max(500).optional().default(25).describe("How many recent posts to analyse.") }).strict(),
-    description: "The Overview page: followers and follower history, totals, and per-post performance for recent posts, reels and videos (views, reach, likes, comments, saves, shares). Some metrics need Instagram insights access and may be null.",
+    description: "The Overview page: followers and follower history, totals, and per-post performance for recent posts, reels and videos (views, reach, likes, comments, saves, shares). audience says where people are: shares in percent by country (two-letter code), city and age, of everyone reached in the last 30 days and of everyone who follows now, out of the known people Instagram could put in a country; null comes with the reason in why. Some metrics need Instagram insights access and may be null.",
     run: async (context, args: { instagram_account_id?: string; post_count: number }) => {
       const { GET } = await import("@/app/api/instagram/overview/route");
       type Post = { id: string; caption: string | null; permalink: string | null; mediaType: string; timestamp: string;
         views: number | null; reach: number | null; likes: number; comments: number; saved: number | null; shares: number | null };
-      const data = await callDashboard<{ account: { id: string; username: string }; followers: number | null; followerHistory: unknown[];
+      const data = await callDashboard<{ account: { id: string; username: string }; followers: number | null; followerHistory: unknown[]; audience: Audience;
         totals: Record<string, number>; insightsAvailable: boolean; truncated: boolean; limitations?: string[]; posts: Post[] }>(
         context, GET, { query: { instagramAccountId: args.instagram_account_id, count: args.post_count } });
       return {
-        account: data.account, followers: data.followers, followerHistory: data.followerHistory.slice(-90), totals: data.totals,
+        account: data.account, followers: data.followers, followerHistory: data.followerHistory.slice(-90), audience: data.audience, totals: data.totals,
         insightsAvailable: data.insightsAvailable, truncated: data.truncated, limitations: data.limitations ?? [],
         posts: data.posts.map(post => ({ ...post, caption: clip(post.caption) })),
       };
