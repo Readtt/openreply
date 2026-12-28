@@ -74,7 +74,7 @@ describe("getAudience", () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     instagram({});
     expect((await getAudience(context, 500)).why.reached).toBe(
-      "Instagram only says this once 100 people were reached in 30 days."
+      "Instagram has no count yet. It needs 100 people reached in 30 days, and is up to two days behind."
     );
     vi.stubGlobal("fetch", async () =>
       Response.json({ error: { message: "No permission", type: "", code: 10 } }, { status: 400 })
