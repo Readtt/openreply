@@ -94,7 +94,7 @@ export async function getAudience(
   const [reached, following] = await Promise.all([
     read(
       "reached_audience_demographics",
-      "Instagram only says this once 100 people were reached in 30 days."
+      "Instagram has no count yet. It needs 100 people reached in 30 days, and is up to two days behind."
     ),
     read(
       "follower_demographics",
